@@ -134,6 +134,7 @@ def _symbol_book_row(
     scanner_summary: dict,
     can_trade: bool,
     strategy_running: bool,
+    already_traded_today: bool = False,
 ) -> dict:
     name = sym["symbol_name"]
     depth = fyers_service.get_market_depth(name)
@@ -190,8 +191,16 @@ def _symbol_book_row(
                 f"Scanner majority is {scanner_bias or '—'} — {signal} blocked"
             )
 
+    if already_traded_today:
+        vwap_reason = "Already traded today"
+
     trade_ready = bool(
-        signal and vwap_signal and scanner_ok and can_trade and strategy_running
+        signal
+        and vwap_signal
+        and scanner_ok
+        and can_trade
+        and strategy_running
+        and not already_traded_today
     )
     total = book_buy + book_sell
     bid_pct = round((book_buy / total) * 100, 2) if total > 0 else 0
@@ -214,6 +223,7 @@ def _symbol_book_row(
         "vwap_reason": vwap_reason,
         "scanner_ok": scanner_ok,
         "trade_ready": trade_ready,
+        "already_traded_today": already_traded_today,
         "cache_age_sec": depth.get("cache_age_sec"),
         "book_source": depth.get("book_source", depth.get("source", "rest")),
     }
@@ -316,6 +326,8 @@ def _market_book_response():
     else:
         trade_block_reason = None
 
+    traded_today = repository.symbols_traded_today() if connected else set()
+
     rows: list[dict] = []
     for sym in symbols:
         try:
@@ -328,6 +340,7 @@ def _market_book_response():
                     scanner_summary=scanner_summary,
                     can_trade=can_trade,
                     strategy_running=strategy_running,
+                    already_traded_today=sym["symbol_name"].upper() in traded_today,
                 )
             )
         except Exception as exc:

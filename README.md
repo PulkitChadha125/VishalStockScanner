@@ -40,7 +40,7 @@ Each second during the trading window, the engine:
 2. For each watchlist symbol, checks **that symbol's market depth** vs its volume difference (must be the same side as the scanner)
 3. If the **VWAP** switch is on, checks the entry pocket + previous-close direction for that same side
 4. Sizes the order from **account balance × leverage**
-5. Enters at most **one trade at a time**, respecting the daily cap
+5. Enters at most **one trade at a time**, **one counted trade per symbol per day**, and respects the daily max
 6. Parks the **target and stop loss as live orders at the broker** and cancels the loser when one fills
 
 ### Core rules
@@ -52,7 +52,8 @@ Each second during the trading window, the engine:
 | **Scanner bias** | Live depth signal per scanner symbol; a side needs a **majority** (`floor(n/2)+1`) to unlock entries in that direction |
 | **Trading window** | Strategy runs only between **start time** and **stop time** (e.g. 09:30–15:00) |
 | **One open trade** | Only **one active trade at a time** across the watchlist, and no new entry until its exit legs are settled |
-| **Max trades per day** | **Universe-wide** daily cap (default **2**) |
+| **One trade per symbol / day** | After a counted trade in a symbol exits, that symbol is done until the next IST day. Unfilled or rejected limits do not lock it. |
+| **Max trades per day** | **Universe-wide** daily cap (e.g. **5** different stocks if max is 5). Resets the next IST day. |
 | **Position size** | `quantity = floor(available_balance × leverage_multiplier / share_price)` |
 | **Daily schedule** | Auto-login at 09:00 IST, auto-start at configured start time, auto-stop at stop time |
 | **VWAP switch** | Global toggle — when **off**, the VWAP entry pocket and previous-close check are skipped for watchlist entries |
@@ -329,6 +330,7 @@ It runs entirely offline against a **temporary database** (it aborts if it is no
 | Scenario | What it proves |
 |----------|----------------|
 | BUY → target fills | Both legs placed with correct types/prices, SL cancelled, trade closed at the traded price, position released |
+| One symbol / day | After that fill, the same symbol cannot re-enter; a different watchlist name still can |
 | SELL → stop fills | Short-side legs mirror correctly, target cancelled |
 | SL leg rejected | Falls back to `hybrid` mode and still exits locally on the stop |
 | Cancel not confirmed | Retries, blocks new entries, resumes once the broker confirms |
@@ -634,8 +636,8 @@ See [Order flow](#order-flow-entry-and-exits) for the fallback behavior when a l
 | Rule | Behavior |
 |------|----------|
 | **One open trade** | No new entry while any position is open |
-| **Same symbol re-entry** | After a trade exits, the same symbol can be entered again if conditions fire and the daily cap is not reached |
-| **Max trades / day** | Stop new entries when the daily cap is reached |
+| **One trade per symbol / day** | After a counted trade exits, that same symbol cannot be entered again until the next IST day |
+| **Max trades / day** | Stop new entries when the daily cap is reached (resets next IST day) |
 | **Trading window** | No entries outside start–stop times |
 | **Stop loss** | Broker SL-L leg; locally monitored (`LTP ≤ SL` for BUY, `LTP ≥ SL` for SELL) if the leg is not live |
 | **Target** | Broker limit leg; locally monitored (`LTP ≥ target` for BUY, `LTP ≤ target` for SELL) if the leg is not live |

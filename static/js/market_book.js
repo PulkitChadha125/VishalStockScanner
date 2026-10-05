@@ -77,6 +77,9 @@
   }
 
   function vwapBadge(row) {
+    if (row.already_traded_today) {
+      return `<span class="book-signal book-signal--none" title="Already traded today">DONE</span>`;
+    }
     if (!row.signal) return '<span class="book-signal book-signal--none">—</span>';
     if (row.trade_ready) {
       const cls = row.vwap_signal === "BUY" ? "book-signal--buy" : "book-signal--sell";

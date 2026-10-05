@@ -523,6 +523,7 @@ def test_unfilled_limit_cancelled_when_ltp_leaves_band() -> None:
     check("zero pnl", closed["pnl"], 0.0)
     check("slot released", repository.get_open_trade(), None)
     check("position released", se.get_open_position(), None)
+    check("unfilled does not lock the symbol", repository.has_symbol_traded_today("GAMMA"), False)
 
     repository.delete_trades(today_only=True)
     disarm("GAMMA", 100.10)
@@ -733,18 +734,28 @@ def test_buy_target_hit(app):
     return closed
 
 
-def test_same_symbol_reentry_after_exit():
-    section("Same symbol can re-enter after the previous trade has exited")
+def test_same_symbol_blocked_other_symbol_allowed():
+    section("Same symbol cannot re-enter today; another symbol still can")
     BROKER.reset()
     scanner_bias("BUY")
+    check("alpha already counted today", repository.has_symbol_traded_today("ALPHA"), True)
+
+    before = len(BROKER.legs("LIMIT", "entry"))
     arm_entry("ALPHA", "BUY", 100.10, fill_price=100.00)
     se._tick()
-    check("same symbol re-enters after exit", len(BROKER.legs("LIMIT", "entry")), 1)
-    second = repository.get_open_trade()
-    check("re-entry is a new trade id", second is not None, True)
-    se.square_off_all_open_trades("STOP")
+    check("alpha does not re-enter", len(BROKER.legs("LIMIT", "entry")), before)
+    check("no open trade after alpha skip", repository.get_open_trade(), None)
     disarm("ALPHA", 100.0)
-    check("position released after re-entry cleanup", repository.get_open_trade(), None)
+
+    arm_entry("BETA", "BUY", 200.0, fill_price=200.0)
+    se._tick()
+    check("other symbol can enter after alpha exited", len(BROKER.legs("LIMIT", "entry")), 1)
+    second = repository.get_open_trade()
+    check("new trade is beta", (second or {}).get("symbol_name", "").upper(), "BETA")
+    se.square_off_all_open_trades("STOP")
+    disarm("BETA", 200.0)
+    repository.delete_trades(symbol="BETA", today_only=True)
+    check("beta lock cleared for later tests", repository.has_symbol_traded_today("BETA"), False)
 
 
 def test_sell_stop_hit():
@@ -934,7 +945,7 @@ def main() -> int:
         test_sell_inside_band_does_not_wait_for_vwap_cross()
         test_prev_close_direction_required()
         first_trade = test_buy_target_hit(app)
-        test_same_symbol_reentry_after_exit()
+        test_same_symbol_blocked_other_symbol_allowed()
         test_sell_stop_hit()
         test_rejected_sl_falls_back_to_local()
         open_trade = test_unconfirmed_cancel_blocks_next_entry()

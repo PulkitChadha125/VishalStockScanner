@@ -894,13 +894,17 @@ def count_trades_today() -> int:
 
 
 def symbols_traded_today() -> set[str]:
-    """Symbol names that already had an entry today (open or closed)."""
+    """Names that already had a counted trade today (open or closed).
+
+    Unfilled / rejected limits do not lock the symbol for the rest of the day.
+    """
     today = market_tz.today_key_ist()
     with get_connection() as conn:
         rows = conn.execute(
             """
             SELECT DISTINCT symbol_name FROM trades
             WHERE date(entry_time) = date(?)
+              AND COALESCE(exit_reason, '') NOT IN ('UNFILLED', 'REJECTED')
             """,
             (today,),
         ).fetchall()
@@ -909,15 +913,19 @@ def symbols_traded_today() -> set[str]:
 
 def has_symbol_traded_today(symbol_name: str) -> bool:
     today = market_tz.today_key_ist()
+    name = (symbol_name or "").strip()
+    if not name:
+        return False
     with get_connection() as conn:
         row = conn.execute(
             """
             SELECT 1 FROM trades
             WHERE date(entry_time) = date(?)
               AND symbol_name = ? COLLATE NOCASE
+              AND COALESCE(exit_reason, '') NOT IN ('UNFILLED', 'REJECTED')
             LIMIT 1
             """,
-            (today, symbol_name.strip()),
+            (today, name),
         ).fetchone()
     return row is not None
 

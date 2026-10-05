@@ -1,6 +1,7 @@
 """
 Background strategy loop: market depth scan, entries, SL/target exits.
-One open position at a time; max trades per day across all symbols.
+One open position at a time; one counted trade per symbol per day;
+max trades per day across the watchlist. Unfilled/rejected limits do not lock a symbol.
 """
 
 from __future__ import annotations
@@ -485,7 +486,10 @@ def _entry_candidate(
       1. Scanner majority already selected BUY-only or SELL-only
       2. This symbol's book vs its volume difference (must match that side)
       3. VWAP pocket + previous close (if the switch is on)
+      4. Not already used for a counted trade today
     """
+    if repository.has_symbol_traded_today(sym.get("symbol_name") or ""):
+        return None
     if not depth or depth.get("error"):
         return None
     if not fyers_service.has_book_totals(depth):
@@ -534,6 +538,14 @@ def _enter_trade(symbol: dict, signal: str, depth: dict):
             flush=True,
         )
         _last_signal = f"BLOCKED_{open_sym}"
+        return
+
+    if repository.has_symbol_traded_today(symbol["symbol_name"]):
+        print(
+            f"[ENTRY BLOCKED] {symbol['symbol_name']} already traded today — skipped",
+            flush=True,
+        )
+        _last_signal = f"TRADED_TODAY_{symbol['symbol_name']}"
         return
 
     side = 1 if signal == "BUY" else -1
@@ -1859,11 +1871,13 @@ def _scan_for_entry():
     symbol_names = [s["symbol_name"] for s in symbols]
     ws_active = fyers_service.is_market_ws_active()
     refreshed = fyers_service.tick_depth_refresh(symbol_names)
+    traded_today = repository.symbols_traded_today()
 
     candidates: list[dict] = []
 
     for sym in symbols:
         name = sym["symbol_name"]
+        already_traded = name.upper() in traded_today
         depth = fyers_service.get_market_depth(name)
         if not depth:
             wait_msg = (
@@ -1930,6 +1944,8 @@ def _scan_for_entry():
                 vwap_note = " vwap=off"
         elif signal and not scanner_ok:
             vwap_note = f" scanner={scanner_bias or 'NEUTRAL'} blocks {signal}"
+        if already_traded:
+            vwap_note += " traded=today"
 
         print(
             (
@@ -1942,6 +1958,9 @@ def _scan_for_entry():
             ),
             flush=True,
         )
+
+        if already_traded:
+            continue
 
         candidate = _entry_candidate(
             sym, depth, scanner_bias, int(scanner_info.get("total") or 0)
