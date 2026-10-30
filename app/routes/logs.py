@@ -135,7 +135,8 @@ def create_order_log():
 
 @logs_bp.route("/app", methods=["GET"])
 def list_app_logs():
-    return jsonify(repository.list_app_logs())
+    limit = request.args.get("limit", default=1000, type=int) or 1000
+    return jsonify(repository.list_app_logs(limit=max(1, min(limit, 10000))))
 
 
 @logs_bp.route("/app/<int:log_id>", methods=["DELETE"])

@@ -11,6 +11,7 @@
   const bannerEl = document.getElementById("market-book-banner");
   const hoursEl = document.getElementById("market-book-hours");
   const scannerEl = document.getElementById("market-book-scanner");
+  const indexEl = document.getElementById("market-book-index");
 
   if (!tbody) return;
 
@@ -88,6 +89,9 @@
     if (row.vwap_ok && row.scanner_ok === false) {
       return `<span class="book-signal book-signal--none" title="${escapeHtml(row.vwap_reason || "Scanner majority does not match")}">SCANNER</span>`;
     }
+    if (row.vwap_ok && row.scanner_ok && row.index_ok === false) {
+      return `<span class="book-signal book-signal--none" title="${escapeHtml(row.vwap_reason || "Index candle colour does not match")}">INDEX</span>`;
+    }
     if (row.vwap_signal) {
       const cls = row.vwap_signal === "BUY" ? "book-signal--buy" : "book-signal--sell";
       return `<span class="book-signal ${cls}" title="Depth + VWAP match — waiting for strategy">${escapeHtml(row.vwap_signal)}</span>`;
@@ -136,6 +140,19 @@
       } else {
         scannerEl.textContent =
           `Scanner: NEUTRAL (${sc.buy_count} BUY / ${sc.sell_count} SELL, need ${sc.majority} of ${sc.total})`;
+      }
+    }
+
+    if (indexEl) {
+      const ig = data.index_gate;
+      indexEl.dataset.side = (ig && ig.allowed_signal) || "none";
+      if (!ig || ig.skipped) {
+        indexEl.textContent = "Index: off (no indexes)";
+      } else if (ig.allowed_signal) {
+        const colour = ig.allowed_signal === "BUY" ? "green" : "red";
+        indexEl.textContent = `Index: ${ig.allowed_signal} only (all ${ig.total} ${colour})`;
+      } else {
+        indexEl.textContent = `Index: no trade · ${ig.reason || "waiting"}`;
       }
     }
   }

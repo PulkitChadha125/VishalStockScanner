@@ -12,7 +12,13 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, time as dt_time
 
-from app import fyers_service, market_tz, repository, scanner_service
+from app import (
+    fyers_service,
+    index_scanner_service,
+    market_tz,
+    repository,
+    scanner_service,
+)
 
 _stop_event = threading.Event()
 _thread: threading.Thread | None = None
@@ -21,6 +27,8 @@ _open_position: OpenPosition | None = None
 _last_tick_at: str | None = None
 _last_signal: str | None = None
 _last_scanner_bias: str | None = None
+# Last index-gate block reported, so a block repeating every tick is logged once.
+_last_index_block_key: tuple | None = None
 # Exit legs whose cancellation the broker has not confirmed yet.
 _pending_leg_cancels: list[dict] = []
 
@@ -519,7 +527,9 @@ def _entry_candidate(
     }
 
 
-def _enter_trade(symbol: dict, signal: str, depth: dict):
+def _enter_trade(
+    symbol: dict, signal: str, depth: dict, index_gate: dict | None = None
+):
     global _open_position, _last_signal
 
     if has_pending_leg_cancels():
@@ -760,6 +770,9 @@ def _enter_trade(symbol: dict, signal: str, depth: dict):
             "vwap_filter_passed": _vwap_enabled(),
             "entry_api_request": order_result.get("request"),
             "entry_api_response": resp,
+            "index_gate": (
+                index_scanner_service.gate_snapshot(index_gate) if index_gate else None
+            ),
             **sizing,
         },
     )
@@ -2008,13 +2021,62 @@ def _scan_for_entry():
             )
         return
 
+    # Last gate before the order: every index's last closed candle must match.
+    index_ok, index_info = index_scanner_service.evaluate_index_gate(signal)
+    if not index_ok:
+        _report_index_block(signal, sym["symbol_name"], index_info)
+        return
+    _clear_index_block()
+
     _log_app(
         f"Signal {signal} on {sym['symbol_name']}: "
         f"book_buy={depth['bid_qty']} book_sell={depth['ask_qty']} "
         f"need>={sym['volume_difference']}",
         {"depth": depth, "candidates": [c["sym"]["symbol_name"] for c in candidates]},
     )
-    _enter_trade(sym, signal, depth)
+    _enter_trade(sym, signal, depth, index_gate=index_info)
+
+
+def _report_index_block(signal: str, symbol_name: str, info: dict) -> None:
+    global _last_signal, _last_index_block_key
+
+    rows = info.get("symbols") or []
+    key = (
+        signal,
+        tuple(
+            (r.get("symbol_name"), r.get("time_frame"), r.get("status"), r.get("candle_start"))
+            for r in rows
+        ),
+    )
+    _last_signal = f"INDEX_BLOCK_{signal}"
+    if key == _last_index_block_key:
+        return
+    _last_index_block_key = key
+    parts = []
+    for r in rows:
+        window = r.get("time_frame") or ""
+        if r.get("candle_start") and r.get("candle_end"):
+            window += f", {r['candle_start']}-{r['candle_end']}"
+        parts.append(f"{r.get('display_name')} ({window}) {str(r.get('status')).upper()}")
+    colours = ", ".join(parts)
+    need = "GREEN" if signal == "BUY" else "RED"
+    message = (
+        f"INDEX BLOCK: {signal} on {symbol_name} not sent - need all {need}; {colours}"
+    )
+    print(f"[{message}]", flush=True)
+    _log_app(
+        message,
+        {
+            "signal": signal,
+            "symbol": symbol_name,
+            "index_gate": index_scanner_service.gate_snapshot(info),
+        },
+    )
+
+
+def _clear_index_block() -> None:
+    global _last_index_block_key
+    _last_index_block_key = None
 
 
 def _tick():
@@ -2120,11 +2182,13 @@ def stop(square_off: bool = True, exit_reason: str = "SESSION") -> tuple[bool, s
 def reset_session_state() -> None:
     """Clear in-memory strategy flags after Stop."""
     global _open_position, _last_signal, _last_tick_at, _thread, _last_scanner_bias
+    global _last_index_block_key
 
     with _lock:
         _open_position = None
         _last_signal = None
         _last_scanner_bias = None
+        _last_index_block_key = None
         _last_tick_at = None
         _thread = None
     fyers_service.clear_depth_cache()

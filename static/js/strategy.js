@@ -35,6 +35,7 @@ let state = {
 };
 
 let pollTimer = null;
+let pollInFlight = false;
 
 window.showAppToast = function showAppToast(message) {
   const toast = document.getElementById("toast");
@@ -139,11 +140,17 @@ function updatePolling() {
   }
   // Always poll so scheduler auto-start/stop updates Start/Stop buttons.
   pollTimer = setInterval(async () => {
+    // Skip while hidden or while the previous poll is still pending, so a
+    // slow server cannot pile up requests.
+    if (pollInFlight || document.hidden) return;
+    pollInFlight = true;
     try {
       state = await apiRequest(STRATEGY_API);
       renderState();
     } catch {
       // ignore background poll errors
+    } finally {
+      pollInFlight = false;
     }
   }, isStrategyRunning() ? 1000 : 2000);
 }

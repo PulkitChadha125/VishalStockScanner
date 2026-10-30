@@ -30,12 +30,14 @@ def create_app(config_class=Config):
 
     from app.routes.symbols import symbols_bp
     from app.routes.scanner import scanner_bp
+    from app.routes.index_scanner import index_scanner_bp
     from app.routes.pages import pages_bp
     from app.routes.logs import logs_bp
     from app.routes.strategy import strategy_bp
 
     app.register_blueprint(symbols_bp, url_prefix="/api/symbols")
     app.register_blueprint(scanner_bp, url_prefix="/api/scanner")
+    app.register_blueprint(index_scanner_bp, url_prefix="/api/index-scanner")
     app.register_blueprint(logs_bp, url_prefix="/api/logs")
     app.register_blueprint(strategy_bp, url_prefix="/api/strategy")
     app.register_blueprint(pages_bp)

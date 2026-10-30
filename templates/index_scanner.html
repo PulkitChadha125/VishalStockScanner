@@ -1,0 +1,125 @@
+{% extends "base.html" %}
+
+{% block title %}Index Scanner{% endblock %}
+
+{% block content %}
+<header class="header">
+  <p class="header__eyebrow">Control / Index candle gate</p>
+  <h1>Index Scanner</h1>
+  <p class="header__subtitle">
+    Last check before an entry is sent — every index's last closed candle must be green for a BUY, or red for a SELL
+  </p>
+</header>
+
+<section class="strategy-bar" id="strategy-bar">
+  <div class="strategy-bar__main">
+    <div class="strategy-bar__status">
+      <span class="status-pill status-pill--sm" id="api-status" data-state="disconnected">
+        <span class="status-pill__dot"></span>
+        <span class="status-pill__text">API off</span>
+      </span>
+      <span class="status-pill status-pill--sm" id="strategy-status" data-state="stopped">
+        <span class="status-pill__dot"></span>
+        <span class="status-pill__text">Stopped</span>
+      </span>
+    </div>
+  </div>
+  <p class="strategy-bar__hint">
+    Each index uses its own timeframe. Candles start at 09:15 IST; an index waits until its first candle of the day has closed.
+    Mixed colours, a doji (close = open) or a candle not yet published by Fyers means no entry. With no indexes added the gate is off.
+  </p>
+</section>
+
+<main class="main">
+  <section class="scanner-summary" id="index-summary" aria-live="polite">
+    <div class="scanner-summary__card">
+      <span class="scanner-summary__label">Indexes</span>
+      <span class="scanner-summary__value" id="index-summary-total">0</span>
+    </div>
+    <div class="scanner-summary__card scanner-summary__card--buy">
+      <span class="scanner-summary__label">Green</span>
+      <span class="scanner-summary__value" id="index-summary-green">0</span>
+    </div>
+    <div class="scanner-summary__card scanner-summary__card--sell">
+      <span class="scanner-summary__label">Red</span>
+      <span class="scanner-summary__value" id="index-summary-red">0</span>
+    </div>
+    <div class="scanner-summary__card">
+      <span class="scanner-summary__label">Waiting / doji</span>
+      <span class="scanner-summary__value" id="index-summary-other">0</span>
+    </div>
+    <div class="scanner-summary__card">
+      <span class="scanner-summary__label">Entries allowed</span>
+      <span class="scanner-summary__value" id="index-summary-allowed">—</span>
+    </div>
+  </section>
+
+  <p class="index-reason" id="index-reason" hidden></p>
+
+  <section class="toolbar toolbar--symbols">
+    <h2 class="section-title">Index list</h2>
+    <button type="button" id="btn-add-index" class="btn btn--primary" data-log-label="Click: Add Index">+ Add Index</button>
+    <span class="toolbar__meta" id="index-updated">Updated: —</span>
+  </section>
+
+  <section class="table-wrap table-wrap--cards">
+    <table class="data-table data-table--cards" id="index-table">
+      <thead>
+        <tr>
+          <th>Index</th>
+          <th>Timeframe</th>
+          <th>Last closed candle</th>
+          <th>Open</th>
+          <th>Close</th>
+          <th>Colour</th>
+          <th>Next check</th>
+          <th class="col-actions">Actions</th>
+        </tr>
+      </thead>
+      <tbody id="index-tbody">
+        <tr class="empty-row" id="index-empty-row">
+          <td colspan="8">No indexes yet — the index gate is off. Click &quot;Add Index&quot; to add one.</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+</main>
+
+<div class="modal" id="index-modal" aria-hidden="true">
+  <div class="modal__backdrop" data-close-modal></div>
+  <div class="modal__dialog" role="dialog" aria-labelledby="index-modal-title">
+    <header class="modal__header">
+      <h2 id="index-modal-title">Add Index</h2>
+      <button type="button" class="modal__close" data-close-modal aria-label="Close">&times;</button>
+    </header>
+    <form id="index-form" class="modal__body" novalidate>
+      <div class="field">
+        <label for="index-preset">Index</label>
+        <select id="index-preset" name="preset" required>
+          <option value="">Loading…</option>
+        </select>
+      </div>
+      <div class="field" id="index-custom-field" hidden>
+        <label for="index-custom">Fyers index symbol</label>
+        <input type="text" id="index-custom" name="custom_symbol" autocomplete="off"
+               placeholder="e.g. NIFTYCPSE">
+        <p class="field__note">Exchange defaults to NSE and "-INDEX" is added if missing.</p>
+      </div>
+      <div class="field">
+        <label for="index-timeframe">Timeframe</label>
+        <select id="index-timeframe" name="time_frame" required></select>
+      </div>
+      <p class="form-error" id="index-form-error" hidden></p>
+      <footer class="modal__footer">
+        <button type="button" class="btn btn--ghost" data-close-modal>Cancel</button>
+        <button type="submit" class="btn btn--primary" id="index-btn-ok">OK</button>
+      </footer>
+    </form>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/strategy.js') }}"></script>
+<script src="{{ url_for('static', filename='js/index_scanner.js') }}"></script>
+{% endblock %}

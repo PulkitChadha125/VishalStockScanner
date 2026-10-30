@@ -1,7 +1,9 @@
 # Vishal Trading Strategy - Web Application
 
 A Flask-based trading control panel and execution service using FYERS integration.  
-This app manages **watchlist** symbol settings, a **scanner** macro gate, strategy scheduling, market-depth signal evaluation, trade execution with **broker-side bracket exits**, and full logging (order + app activity).
+This app manages **watchlist** symbol settings, a **scanner** macro gate, an **index candle-colour** gate, strategy scheduling, market-depth signal evaluation, trade execution with **broker-side bracket exits**, and full logging (order + app activity).
+
+> **Every trading condition and switch is documented in [STRATEGY.md](STRATEGY.md).**
 
 ---
 
@@ -18,7 +20,7 @@ This app manages **watchlist** symbol settings, a **scanner** macro gate, strate
 - [REST API reference](#rest-api-reference)
 - [Database](#database)
 - [For developers](#for-developers)
-- [Trading Logic (Conditions)](#trading-logic-conditions)
+- [Trading Logic (Conditions)](#trading-logic-conditions) — full reference in [STRATEGY.md](STRATEGY.md)
 - [Known Notes](#known-notes)
 
 ---
@@ -33,15 +35,17 @@ The strategy has two symbol lists:
 |------|---------|
 | **Watchlist** (`symbol_settings`) | Symbols where trades are actually placed when depth (+ optional VWAP) passes |
 | **Scanner** (`scanner_settings` / `scanner.csv`) | Broader universe used to decide **whether only BUY or only SELL** is allowed right now |
+| **Index Scanner** (`index_scanner_settings`) | Indexes (e.g. NIFTY 50, NIFTY PHARMA) whose **last closed candle colour** is the final check before an entry is sent |
 
 Each second during the trading window, the engine:
 
 1. Checks the **scanner majority** — BUY majority → only BUY trades; SELL majority → only SELL trades; otherwise no trades
 2. For each watchlist symbol, checks **that symbol's market depth** vs its volume difference (must be the same side as the scanner)
 3. If the **VWAP** switch is on, checks the entry pocket + previous-close direction for that same side
-4. Sizes the order from **account balance × leverage**
-5. Enters at most **one trade at a time**, **one counted trade per symbol per day**, and respects the daily max
-6. Parks the **target and stop loss as live orders at the broker** and cancels the loser when one fills
+4. Checks the **Index Scanner**: every index's last closed candle must be **green for BUY** / **red for SELL** (skipped when no index is added)
+5. Sizes the order from **account balance × leverage**
+6. Enters at most **one trade at a time**, **one counted trade per symbol per day**, and respects the daily max
+7. Parks the **target and stop loss as live orders at the broker** and cancels the loser when one fills
 
 ### Core rules
 
@@ -155,6 +159,7 @@ When one leg fills, the other is cancelled and then **re-read from the orderbook
 |------|-----|---------|
 | Symbol Settings | `/` | Strategy controls, VWAP toggle, leverage, watchlist table, live order book |
 | Scanner | `/scanner` | Scanner symbol CRUD, live depth majority summary |
+| Index Scanner | `/index-scanner` | Index CRUD (per-index timeframe), live last-closed-candle colour and the resulting allowed side |
 | Order Logs | `/order-logs` | Entry/exit rows, position sizing, exit legs, P&amp;L |
 | App Logs | `/app-logs` | UI clicks and system activity |
 
@@ -201,6 +206,8 @@ Vishal Project 1/
 ├── main.py
 ├── run.bat
 ├── requirements.txt
+├── README.md
+├── STRATEGY.md              # Every trading condition and switch
 ├── scanner.csv              # Bootstrap scanner list (Name, Timeframe, Volume Diff) — optional
 ├── FyersCredentials.csv     # FYERS API credentials (keep private)
 ├── FyresIntegration.py      # Raw FYERS SDK layer (orders, cancel, orderbook, websockets)
@@ -211,6 +218,7 @@ Vishal Project 1/
 │   ├── repository.py
 │   ├── scanner_csv.py       # Scanner CSV parse/export
 │   ├── scanner_service.py   # Depth signal + live majority bias
+│   ├── index_scanner_service.py # Index last-closed-candle colour gate
 │   ├── symbols_csv.py       # Watchlist CSV parse/export
 │   ├── fyers_credentials.py
 │   ├── fyers_service.py
@@ -223,13 +231,15 @@ Vishal Project 1/
 │       ├── symbols.py
 │       ├── scanner.py
 │       ├── strategy.py
+│       ├── index_scanner.py
 │       └── logs.py
 ├── templates/
 ├── static/
 │   ├── css/style.css
-│   └── js/                  # symbols, scanner, strategy, market_book, order_logs, logs
+│   └── js/                  # symbols, scanner, index_scanner, strategy, market_book, order_logs, logs
 ├── tests/
-│   └── test_end_to_end.py   # End-to-end order flow test (fake broker)
+│   ├── test_end_to_end.py   # End-to-end order flow test (fake broker)
+│   └── stress_test.py       # Load, concurrency and memory-leak test (fake broker)
 └── data/
     └── symbols.db
 ```
@@ -335,10 +345,28 @@ It runs entirely offline against a **temporary database** (it aborts if it is no
 | SL leg rejected | Falls back to `hybrid` mode and still exits locally on the stop |
 | Cancel not confirmed | Retries, blocks new entries, resumes once the broker confirms |
 | EOD square-off | Cancels both legs before the market exit |
+| Index candle gate | All green → BUY, all red → SELL; mixed / doji / unpublished candle / first candle not closed → blocked; per-index timeframes; no indexes → gate off |
 | VWAP entry pocket | BUY only in 95–98, SELL only in 102–105 (2% down / 5% up); dead zone 98–102 is blocked; previous close must sit on the correct side of VWAP |
 | API surface | `/api/strategy` and `/api/logs/orders` expose the leg data the UI renders |
+| Hardening | Duplicate index + timeframe rejected by the DB, deleted indexes dropped from the candle cache, app log list capped, SQLite in WAL mode |
 
 Exit code is `0` when every check passes.
+
+### Stress / leak test
+
+```powershell
+.\.venv\Scripts\python.exe tests\stress_test.py
+```
+
+Also offline (fake broker, temporary database). Takes about 10 minutes:
+
+| Phase | What it does | Pass criteria |
+|-------|--------------|---------------|
+| Engine soak | 400 full trade lifecycles (entry → fill → exit legs → OCO cancel) plus blocked / idle ticks | All lifecycles complete; Python heap flat after warm-up |
+| HTTP load | 32 threads × 3 × 30 s hitting every page and API (reads, index/symbol CRUD, app logs) while the real engine thread ticks | No 5xx or exceptions; heap flat; no thread leak |
+| Duplicate race | 24 simultaneous `POST /api/index-scanner` of the same index | Exactly one row created, the rest get `400` |
+
+Frontend pollers (`strategy.js`, `scanner.js`, `index_scanner.js`, `market_book.js`) skip a poll while the previous request is still pending and pause while the tab is hidden, so a slow server never piles up requests.
 
 ---
 
@@ -435,6 +463,20 @@ CIPLA,1m,25000
 }
 ```
 
+### Index Scanner — `/api/index-scanner`
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/index-scanner` | List indexes |
+| GET | `/api/index-scanner/options` | Preset index list + allowed timeframes |
+| GET | `/api/index-scanner/status` | Last closed candle + colour per index and the allowed side |
+| GET | `/api/index-scanner/<id>` | Get one index |
+| POST | `/api/index-scanner` | Add index |
+| PUT | `/api/index-scanner/<id>` | Update index |
+| DELETE | `/api/index-scanner/<id>` | Delete index |
+
+**Body:** `{"symbol_name": "NSE:NIFTYPHARMA-INDEX", "time_frame": "15m"}`. A plain name such as `nifty pharma` becomes `NSE:NIFTYPHARMA-INDEX`. Timeframes: `1m 2m 3m 5m 10m 15m 20m 30m 45m 1h 2h 3h 4h 1d` (Fyers history resolutions). The same index + timeframe cannot be added twice.
+
 ### Logs — `/api/logs`
 
 | Method | Endpoint | Description |
@@ -444,7 +486,7 @@ CIPLA,1m,25000
 | DELETE | `/api/logs/orders/<trade_id>` | Delete one trade log |
 | DELETE | `/api/logs/orders` | Delete trades matching the current filter |
 | POST | `/api/logs/orders` | Record an order |
-| GET | `/api/logs/app` | List app logs |
+| GET | `/api/logs/app` | List app logs, newest first (newest 1,000; `?limit=` up to 10,000) |
 | POST | `/api/logs/app` | Record activity |
 
 ---
@@ -457,6 +499,7 @@ SQLite file: `data/symbols.db`
 |-------|---------|
 | `symbol_settings` | Watchlist: symbol, timeframe, volume_difference, SL%, target%, **entry_range_down_pct**, **entry_range_up_pct** |
 | `scanner_settings` | Scanner: symbol, timeframe, volume_difference |
+| `index_scanner_settings` | Index Scanner: Fyers index symbol, display name, timeframe |
 | `strategy_settings` | Single row: times, max trades, timezone, `vwap_enabled`, `leverage_multiplier`, running/API flags |
 | `trades` | Open/closed trades with a JSON `details` blob |
 | `order_logs` | Order audit trail (entry, legs, cancels, exits) |
@@ -476,6 +519,8 @@ SQLite file: `data/symbols.db`
 | `vwap`, `entry_ltp`, `prev_close`, `entry_range_down_pct`, `entry_range_up_pct`, `vwap_band_low`, `vwap_band_high` | Session VWAP, last completed close, and the side pocket (low–high) at entry |
 
 On first run, if `scanner_settings` is empty and `scanner.csv` exists in the project root, symbols are imported automatically.
+
+The database runs in **WAL** mode with a 30 s lock timeout, so the engine thread, scheduler and API requests can write at the same time without `database is locked` errors. `index_scanner_settings` has a unique index on `(symbol_name, time_frame)`.
 
 ---
 
@@ -606,7 +651,24 @@ Buy vs sell already had to pass scanner majority and this symbol's market depth 
 
 When the VWAP switch is off, this gate is skipped entirely. If VWAP or LTP is missing, the entry is skipped.
 
-### Step 4 — Position sizing
+### Step 4 — Index candle colour (Index Scanner)
+
+The last check before the entry is sent, after the scanner, depth and VWAP gates have all passed and live depth has been re-read.
+
+| Index Scanner | Allowed |
+|---------------|---------|
+| Every index's last closed candle **green** (close > open) | BUY only |
+| Every index's last closed candle **red** (close < open) | SELL only |
+| Mixed colours, a doji (close = open), a candle not yet published, no data | **No entry** |
+| No indexes added | Gate off |
+
+- **Each index has its own timeframe** (e.g. NIFTY 50 on 5m, NIFTY PHARMA on 15m) and is judged on its own last *fully closed* candle. Candles are aligned to 09:15 IST: at 14:37 a 15m index uses 14:15–14:30, a 5m index uses 14:30–14:35.
+- **First candle of the day:** an index waits until its first candle has closed (5m → 09:20, 15m → 09:30, 1h → 10:15). Until then no entry is sent.
+- **Fetching:** the Fyers history API is called once per index when a new candle closes and cached until the next close. A candle Fyers has not published yet is retried every 3 s (every 20 s after a minute) and an older candle is never used instead. `1d` uses the previous session's daily candle.
+- A blocked entry sends no order, does not count toward max trades and does not lock the symbol — it is re-checked on the next tick. The block is logged once per state as `INDEX BLOCK: ...` in App Logs.
+- Only affects **opening** a trade. Exits (target / SL legs, EOD) are unchanged. Each trade stores the index candles it was taken on (`index_gate`), shown as **Index candles** in the order log detail.
+
+### Step 5 — Position sizing
 
 ```
 exposure = available_balance × leverage_multiplier
@@ -615,14 +677,14 @@ quantity = floor(exposure / share_price)
 
 If the balance cannot fund a single share (or is unavailable), the engine still sends **1 share** so the attempt and the broker's response are logged. Every sizing input is stored on the trade and shown in the order log. `share_price` is the live ask (BUY) or bid (SELL).
 
-### Step 5 — Entry execution
+### Step 6 — Entry execution
 
 - Among symbols that passed depth + scanner + (optional) VWAP, pick the **strongest volume margin**.
 - Re-read live depth immediately before ordering. If the book is no longer that side, **do not send** the order.
 - Send a **limit order at the live ask (BUY) or live bid (SELL)**. The VWAP pocket is only a filter; 95/98/102/105 are never the order price.
 - The order stays `PENDING` and occupies the one-position slot until it fills, is cancelled, or is rejected. Exit legs are placed only after the fill.
 
-### Step 6 — Bracket exits
+### Step 7 — Bracket exits
 
 - Place the **target limit** and **stop-loss SL-L** orders, both full quantity, both opposite to the entry.
 - Poll both order ids every tick; when one fills, cancel the other and confirm the cancellation.
@@ -661,6 +723,9 @@ See [Order flow](#order-flow-entry-and-exits) for the fallback behavior when a l
 - If the server restarts, a stale `is_running` in the DB is reconciled when engine status is read, and any open trade's exit legs are resumed from the trade record.
 - Both exit legs are full quantity on the same side. If FYERS applies a fresh-order margin check to the second leg it may be rejected — the trade then runs in `hybrid` mode (visible in the order log). Verify with a small position on the first live run.
 - Exit legs sit at the broker as **DAY** orders. If the app is stopped without a square-off, cancel any leftover legs from the FYERS terminal.
+- SQLite WAL mode creates `data/symbols.db-wal` and `data/symbols.db-shm` while the app runs; they are git-ignored. Stop the app before copying the database file.
+- The App Logs page shows the newest 1,000 entries; older ones stay in the database until **Delete all app logs**.
+- An entry limit still **unfilled** when Stop or EOD cancels it is recorded as `SESSION` / `EOD` (not `UNFILLED`), so it counts toward max trades and locks the symbol for the day.
 
 ---
 

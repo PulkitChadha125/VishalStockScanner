@@ -19,6 +19,7 @@ const detailTitle = document.getElementById("trade-detail-title");
 const detailEntryLtp = document.getElementById("detail-entry-ltp");
 const detailEntryBuffer = document.getElementById("detail-entry-buffer");
 const detailVwapBand = document.getElementById("detail-vwap-band");
+const detailIndexGate = document.getElementById("detail-index-gate");
 const detailEntryPrice = document.getElementById("detail-entry-price");
 const detailEntryOrderType = document.getElementById("detail-entry-order-type");
 const detailEntryLimit = document.getElementById("detail-entry-limit");
@@ -330,6 +331,21 @@ function fillTradeModal(trade) {
       detailVwapBand.textContent = `${low} – ${high}`;
     } else {
       detailVwapBand.textContent = "—";
+    }
+  }
+  if (detailIndexGate) {
+    const gate = trade.index_gate;
+    if (!gate) {
+      detailIndexGate.textContent = "—";
+    } else if (gate.skipped) {
+      detailIndexGate.textContent = "Off (no indexes)";
+    } else {
+      detailIndexGate.textContent = (gate.symbols || [])
+        .map((r) => {
+          const when = r.candle_start ? `${r.candle_start}–${r.candle_end}` : r.candle_date || "";
+          return `${r.display_name} ${r.time_frame} ${when} ${String(r.status).toUpperCase()}`;
+        })
+        .join(" · ");
     }
   }
   detailEntryPrice.textContent = formatNum(trade.entry_price);

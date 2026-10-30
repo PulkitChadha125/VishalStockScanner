@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,6 +43,7 @@ from app import (  # noqa: E402
     create_app,
     database,
     fyers_service,
+    index_scanner_service as iss,
     market_tz,
     repository,
     scanner_service,
@@ -928,6 +929,393 @@ def test_api_surface(app, first_trade):
     check("order log records SL-L leg", "SL-L" in types, True)
 
 
+# --------------------------------------------------------------------------
+# Index Scanner (candle colour gate)
+# --------------------------------------------------------------------------
+# Fixed weekday clock for the index gate: Thu 29 Oct 2026 14:37 IST.
+INDEX_NOW = iss.IST.localize(datetime(2026, 10, 29, 14, 37))
+INDEX_CANDLES: dict[tuple[str, str], list] = {}
+INDEX_FETCHES: list[tuple[str, str]] = []
+INDEX_WATCH = ["IDXA", "IDXB", "IDXC", "IDXD", "IDXE", "IDXF", "IDXG"]
+
+
+def ist(hh: int, mm: int, day: int = 29) -> datetime:
+    return iss.IST.localize(datetime(2026, 10, day, hh, mm))
+
+
+def candle(start: datetime, open_p: float, close_p: float) -> list:
+    return [
+        int(start.timestamp()),
+        open_p,
+        max(open_p, close_p) + 1,
+        min(open_p, close_p) - 1,
+        close_p,
+        1000,
+    ]
+
+
+def fake_fetch(symbol, resolution, date_from, date_to):
+    INDEX_FETCHES.append((symbol, resolution))
+    request = {"symbol": symbol, "resolution": resolution}
+    return list(INDEX_CANDLES.get((symbol, resolution), [])), request, {"s": "ok"}
+
+
+def install_index_fakes() -> None:
+    iss._fetch_candles = fake_fetch
+    iss._now = lambda: INDEX_NOW
+
+
+def set_index_candles(symbol: str, resolution: str, candles: list) -> None:
+    INDEX_CANDLES[(symbol, resolution)] = candles
+    iss.clear_cache()
+
+
+def clear_indexes() -> None:
+    for row in repository.list_index_scanner_symbols():
+        repository.delete_index_scanner_symbol(row["id"])
+    INDEX_CANDLES.clear()
+    iss.clear_cache()
+
+
+def add_index(symbol: str, tf: str) -> dict:
+    return repository.create_index_scanner_symbol(
+        symbol, iss.display_name_for(symbol), tf
+    )
+
+
+def release_position() -> None:
+    """Cancel the resting entry so the next scenario starts flat (UNFILLED never locks)."""
+    se.square_off_all_open_trades("TEST")
+    se._clear_index_block()
+
+
+def index_entry_attempt(symbol: str, direction: str) -> list:
+    BROKER.reset()
+    scanner_bias(direction)
+    arm_entry(symbol, direction, 100.10, fill_price=100.00)
+    se._tick()
+    sent = BROKER.legs("LIMIT", "entry")
+    disarm(symbol, 100.10)
+    return sent
+
+
+def hhmm(dt) -> str:
+    return dt.strftime("%H:%M")
+
+
+def test_index_window_math() -> None:
+    section("Index scanner: last closed candle window (09:15 aligned)")
+    w = iss.last_closed_window("15m", ist(14, 37))
+    check("15m @14:37 -> 14:15-14:30", (hhmm(w["start"]), hhmm(w["end"])), ("14:15", "14:30"))
+    w = iss.last_closed_window("15m", ist(14, 30))
+    check("15m @14:30 -> 14:15 candle just closed", hhmm(w["start"]), "14:15")
+    w = iss.last_closed_window("15m", ist(14, 45))
+    check("15m @14:45 -> 14:30 candle", hhmm(w["start"]), "14:30")
+    w = iss.last_closed_window("5m", ist(14, 37))
+    check("5m @14:37 -> 14:30 candle", hhmm(w["start"]), "14:30")
+    w = iss.last_closed_window("15m", ist(9, 29))
+    check("15m @09:29 waits for first candle",
+          (w["state"], hhmm(w["first_close"])), ("waiting_first", "09:30"))
+    w = iss.last_closed_window("15m", ist(9, 30))
+    check("15m @09:30 -> 09:15 candle", (w["state"], hhmm(w["start"])), ("ready", "09:15"))
+    check("5m @09:19 waits", iss.last_closed_window("5m", ist(9, 19))["state"], "waiting_first")
+    check("1h @10:14 waits", iss.last_closed_window("1h", ist(10, 14))["state"], "waiting_first")
+    w = iss.last_closed_window("1h", ist(10, 15))
+    check("1h @10:15 -> 09:15 candle", hhmm(w["start"]), "09:15")
+    w = iss.last_closed_window("45m", ist(15, 40))
+    check("45m after close -> 15:15-15:30", (hhmm(w["start"]), hhmm(w["end"])), ("15:15", "15:30"))
+    w = iss.last_closed_window("15m", ist(11, 0, day=31))
+    check("weekend -> closed", w["state"], "closed")
+    check("green = close > open", iss.candle_color(100, 101), "green")
+    check("red = close < open", iss.candle_color(100, 99), "red")
+    check("doji = close == open", iss.candle_color(100, 100), "doji")
+
+
+def test_index_symbol_normalisation() -> None:
+    section("Index scanner: symbol normalisation")
+    check("plain name", iss.normalize_index_symbol("niftypharma")[0], "NSE:NIFTYPHARMA-INDEX")
+    check("spaces removed", iss.normalize_index_symbol("nifty 50")[0], "NSE:NIFTY50-INDEX")
+    check("full symbol kept", iss.normalize_index_symbol("NSE:NIFTYBANK-INDEX")[0],
+          "NSE:NIFTYBANK-INDEX")
+    check("empty rejected", iss.normalize_index_symbol("  ")[0], None)
+    check("junk rejected", iss.normalize_index_symbol("NIFTY;DROP")[0], None)
+    check("preset label", iss.display_name_for("NSE:NIFTY50-INDEX"), "NIFTY 50")
+    check("custom label", iss.display_name_for("NSE:NIFTYCPSE-INDEX"), "NIFTYCPSE")
+
+
+def test_index_all_green_allows_buy() -> None:
+    section("Index gate: all GREEN (per-index timeframes) -> BUY sent")
+    clear_indexes()
+    add_index("NSE:NIFTY50-INDEX", "5m")
+    add_index("NSE:NIFTYPHARMA-INDEX", "15m")
+    # The forming candles (14:35 / 14:30) are red and must be ignored.
+    set_index_candles("NSE:NIFTY50-INDEX", "5", [
+        candle(ist(14, 25), 100, 99),
+        candle(ist(14, 30), 100, 101),
+        candle(ist(14, 35), 101, 90),
+    ])
+    set_index_candles("NSE:NIFTYPHARMA-INDEX", "15", [
+        candle(ist(14, 15), 50, 51),
+        candle(ist(14, 30), 51, 40),
+    ])
+    INDEX_FETCHES.clear()
+    sent = index_entry_attempt("IDXA", "BUY")
+    check("buy entry sent", len(sent), 1)
+    check("each index fetched on its own resolution", sorted(set(INDEX_FETCHES)),
+          [("NSE:NIFTY50-INDEX", "5"), ("NSE:NIFTYPHARMA-INDEX", "15")])
+    trade = repository.get_open_trade()
+    gate = (trade or {}).get("index_gate") or {}
+    check("trade stores index gate", gate.get("allowed_signal"), "BUY")
+    check("trade stores both candles",
+          [(r["display_name"], r["candle_start"], r["status"]) for r in gate.get("symbols", [])],
+          [("NIFTY 50", "14:30", "green"), ("NIFTY PHARMA", "14:15", "green")])
+    release_position()
+
+    INDEX_FETCHES.clear()
+    iss.get_index_bias()
+    iss.get_index_bias()
+    check("cached until next candle close (no refetch)", INDEX_FETCHES, [])
+
+
+def test_index_mixed_blocks() -> None:
+    section("Index gate: one GREEN + one RED -> no entry")
+    clear_indexes()
+    add_index("NSE:NIFTY50-INDEX", "15m")
+    add_index("NSE:NIFTYPHARMA-INDEX", "15m")
+    set_index_candles("NSE:NIFTY50-INDEX", "15", [candle(ist(14, 15), 100, 101)])
+    set_index_candles("NSE:NIFTYPHARMA-INDEX", "15", [candle(ist(14, 15), 50, 49)])
+    check("no buy entry on mixed colours", len(index_entry_attempt("IDXB", "BUY")), 0)
+    check("no open trade", repository.get_open_trade(), None)
+    check("symbol not locked for the day", repository.has_symbol_traded_today("IDXB"), False)
+    logs = [row["description"] for row in repository.list_app_logs()[:20]]
+    check("INDEX BLOCK logged", any("INDEX BLOCK: BUY on IDXB" in d for d in logs), True)
+    check("no sell entry on mixed colours", len(index_entry_attempt("IDXB", "SELL")), 0)
+
+
+def test_index_all_red_allows_sell_only() -> None:
+    section("Index gate: all RED -> SELL sent, BUY blocked")
+    clear_indexes()
+    add_index("NSE:NIFTY50-INDEX", "15m")
+    add_index("NSE:NIFTYBANK-INDEX", "10m")
+    set_index_candles("NSE:NIFTY50-INDEX", "15", [candle(ist(14, 15), 100, 98)])
+    set_index_candles("NSE:NIFTYBANK-INDEX", "10", [candle(ist(14, 25), 200, 150)])
+    check("buy blocked when candles are red", len(index_entry_attempt("IDXC", "BUY")), 0)
+    sent = index_entry_attempt("IDXC", "SELL")
+    check("sell entry sent", len(sent), 1)
+    check("sell entry side", sent[0]["side"] if sent else None, -1)
+    release_position()
+
+
+def test_index_green_blocks_sell() -> None:
+    section("Index gate: single GREEN index -> SELL blocked, BUY sent")
+    clear_indexes()
+    add_index("NSE:NIFTY50-INDEX", "15m")
+    set_index_candles("NSE:NIFTY50-INDEX", "15", [candle(ist(14, 15), 100, 105)])
+    check("sell blocked", len(index_entry_attempt("IDXD", "SELL")), 0)
+    check("buy sent", len(index_entry_attempt("IDXD", "BUY")), 1)
+    release_position()
+
+
+def test_index_doji_blocks() -> None:
+    section("Index gate: doji (close == open) -> no entry")
+    clear_indexes()
+    add_index("NSE:NIFTY50-INDEX", "15m")
+    set_index_candles("NSE:NIFTY50-INDEX", "15", [candle(ist(14, 15), 100, 100)])
+    check("buy blocked on doji", len(index_entry_attempt("IDXE", "BUY")), 0)
+    check("sell blocked on doji", len(index_entry_attempt("IDXE", "SELL")), 0)
+
+
+def test_index_waits_for_first_candle() -> None:
+    global INDEX_NOW
+    section("Index gate: first candle of the day not closed -> no entry")
+    saved = INDEX_NOW
+    INDEX_NOW = ist(9, 25)
+    clear_indexes()
+    add_index("NSE:NIFTY50-INDEX", "15m")
+    set_index_candles("NSE:NIFTY50-INDEX", "15", [candle(ist(9, 15), 100, 110)])
+    INDEX_FETCHES.clear()
+    check("buy blocked before 09:30", len(index_entry_attempt("IDXF", "BUY")), 0)
+    check("no history call before first close", INDEX_FETCHES, [])
+    row = iss.get_index_bias()[1]["symbols"][0]
+    check("row says waiting until 09:30", (row["status"], row["next_check"]), ("waiting", "09:30"))
+    INDEX_NOW = ist(9, 30)
+    check("buy sent once the 09:15 candle closed green",
+          len(index_entry_attempt("IDXF", "BUY")), 1)
+    release_position()
+    INDEX_NOW = saved
+
+
+def test_index_unpublished_candle_waits() -> None:
+    section("Index gate: candle not published yet -> waits, never uses an older one")
+    clear_indexes()
+    add_index("NSE:NIFTY50-INDEX", "15m")
+    # Only the 14:00 candle (green) exists; 14:15 is the one that should be judged.
+    set_index_candles("NSE:NIFTY50-INDEX", "15", [candle(ist(14, 0), 100, 110)])
+    check("stale green candle is not used", len(index_entry_attempt("IDXG", "BUY")), 0)
+    row = iss.get_index_bias()[1]["symbols"][0]
+    check("row waits for 14:15-14:30",
+          (row["status"], row["candle_start"], row["candle_end"]), ("waiting", "14:15", "14:30"))
+    INDEX_CANDLES[("NSE:NIFTY50-INDEX", "15")].append(candle(ist(14, 15), 110, 120))
+    saved_retry = (iss.PENDING_RETRY_SEC, iss.PENDING_SLOW_RETRY_SEC)
+    iss.PENDING_RETRY_SEC = iss.PENDING_SLOW_RETRY_SEC = 0
+    check("sent once the candle is published", len(index_entry_attempt("IDXG", "BUY")), 1)
+    iss.PENDING_RETRY_SEC, iss.PENDING_SLOW_RETRY_SEC = saved_retry
+    release_position()
+
+
+def test_index_daily_and_login() -> None:
+    section("Index gate: daily timeframe + not logged in")
+    clear_indexes()
+    add_index("NSE:NIFTY50-INDEX", "1d")
+    set_index_candles("NSE:NIFTY50-INDEX", "1D", [
+        candle(iss.IST.localize(datetime(2026, 10, 27)), 100, 90),
+        candle(iss.IST.localize(datetime(2026, 10, 28)), 100, 105),
+        candle(iss.IST.localize(datetime(2026, 10, 29)), 105, 50),
+    ])
+    allowed, info = iss.get_index_bias()
+    check("daily uses previous session candle",
+          (allowed, info["symbols"][0]["candle_date"]), ("BUY", "2026-10-28"))
+    fyers_service.is_connected = lambda: False
+    iss.clear_cache()
+    allowed, info = iss.get_index_bias()
+    check("logged out -> no trade", (allowed, info["symbols"][0]["status"]),
+          (None, "login_required"))
+    fyers_service.is_connected = lambda: True
+
+
+def test_index_gate_off_when_empty() -> None:
+    section("Index gate: no indexes -> gate off, trading as before")
+    clear_indexes()
+    allowed, info = iss.get_index_bias()
+    check("gate skipped", (allowed, info["skipped"]), (None, True))
+    check("evaluate passes BUY", iss.evaluate_index_gate("BUY")[0], True)
+    check("evaluate passes SELL", iss.evaluate_index_gate("SELL")[0], True)
+
+
+def test_index_api(app) -> None:
+    section("Index scanner API + pages")
+    clear_indexes()
+    client = app.test_client()
+    check("page renders", client.get("/index-scanner").status_code, 200)
+    check("sidebar link on other pages", b"/index-scanner" in client.get("/").data, True)
+    opts = client.get("/api/index-scanner/options").get_json()
+    check("timeframes offered", [t["value"] for t in opts["timeframes"]],
+          ["1m", "2m", "3m", "5m", "10m", "15m", "20m", "30m", "45m",
+           "1h", "2h", "3h", "4h", "1d"])
+    check("presets include NIFTY 50",
+          any(p["symbol"] == "NSE:NIFTY50-INDEX" for p in opts["presets"]), True)
+
+    res = client.post("/api/index-scanner",
+                      json={"symbol_name": "NSE:NIFTY50-INDEX", "time_frame": "5m"})
+    check("create preset 201", res.status_code, 201)
+    nifty = res.get_json()
+    res = client.post("/api/index-scanner",
+                      json={"symbol_name": "nifty pharma", "time_frame": "15m"})
+    check("create typed name 201", res.status_code, 201)
+    pharma = res.get_json()
+    check("typed name normalised", (pharma["symbol_name"], pharma["display_name"]),
+          ("NSE:NIFTYPHARMA-INDEX", "NIFTY PHARMA"))
+    check("duplicate rejected", client.post(
+        "/api/index-scanner", json={"symbol_name": "NIFTY50", "time_frame": "5m"}
+    ).status_code, 400)
+    check("bad timeframe rejected", client.post(
+        "/api/index-scanner", json={"symbol_name": "NIFTY50", "time_frame": "7m"}
+    ).status_code, 400)
+    check("empty symbol rejected", client.post(
+        "/api/index-scanner", json={"symbol_name": "", "time_frame": "5m"}
+    ).status_code, 400)
+
+    res = client.put(f"/api/index-scanner/{nifty['id']}",
+                     json={"symbol_name": "NSE:NIFTY50-INDEX", "time_frame": "15m"})
+    check("update timeframe", (res.status_code, res.get_json().get("time_frame")), (200, "15m"))
+    check("update into duplicate rejected", client.put(
+        f"/api/index-scanner/{pharma['id']}",
+        json={"symbol_name": "NSE:NIFTY50-INDEX", "time_frame": "15m"},
+    ).status_code, 400)
+    check("update missing id 404", client.put(
+        "/api/index-scanner/99999", json={"symbol_name": "NIFTYIT", "time_frame": "5m"}
+    ).status_code, 404)
+
+    set_index_candles("NSE:NIFTY50-INDEX", "15", [candle(ist(14, 15), 100, 101)])
+    set_index_candles("NSE:NIFTYPHARMA-INDEX", "15", [candle(ist(14, 15), 50, 49)])
+    status = client.get("/api/index-scanner/status").get_json()
+    check("status lists both", len(status["symbols"]), 2)
+    check("status mixed -> no trade",
+          (status["allowed_signal"], status["summary"]["green_count"],
+           status["summary"]["red_count"]), (None, 1, 1))
+    book = client.get("/api/symbols/market-book").get_json()
+    check("market book carries index gate", (book.get("index_gate") or {}).get("skipped"), False)
+
+    check("delete 200", client.delete(f"/api/index-scanner/{pharma['id']}").status_code, 200)
+    check("delete again 404", client.delete(f"/api/index-scanner/{pharma['id']}").status_code, 404)
+    check("one left", len(client.get("/api/index-scanner").get_json()), 1)
+    clear_indexes()
+
+
+def test_stress_fixes(app) -> None:
+    section("Hardening: duplicate index guard, cache prune, app log cap, SQLite WAL")
+    clear_indexes()
+    add_index("NSE:NIFTY50-INDEX", "5m")
+    try:
+        add_index("NSE:NIFTY50-INDEX", "5m")
+        dup_blocked = False
+    except database.sqlite3.IntegrityError:
+        dup_blocked = True
+    check("DB unique index rejects a duplicate index + timeframe", dup_blocked, True)
+    check("still one row", len(repository.list_index_scanner_symbols()), 1)
+
+    other = add_index("NSE:NIFTYIT-INDEX", "15m")
+    set_index_candles("NSE:NIFTY50-INDEX", "5", [candle(ist(14, 30), 100, 101)])
+    set_index_candles("NSE:NIFTYIT-INDEX", "15", [candle(ist(14, 15), 100, 101)])
+    iss.get_index_bias()
+    check("cache holds both indexes", len(iss._cache), 2)
+    repository.delete_index_scanner_symbol(other["id"])
+    iss.get_index_bias()
+    check("deleted index dropped from cache", sorted(iss._cache), [("NSE:NIFTY50-INDEX", "5m")])
+
+    client = app.test_client()
+    for n in range(5):
+        repository.create_app_log("activity", f"cap test {n}")
+    check("app logs ?limit=3 returns 3", len(client.get("/api/logs/app?limit=3").get_json()), 3)
+    check("app logs limit=0 falls back to default", len(client.get("/api/logs/app?limit=0").get_json()) >= 5, True)
+
+    with database.get_connection() as conn:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    check("SQLite journal mode", mode, "wal")
+    clear_indexes()
+
+
+def run_index_scanner_tests(app) -> None:
+    install_index_fakes()
+    settings = repository.get_strategy_settings()
+    repository.update_strategy_config(
+        settings["start_time"],
+        settings["stop_time"],
+        100,
+        settings["timezone"],
+        vwap_enabled=False,
+        leverage_multiplier=settings["leverage_multiplier"],
+    )
+    repository.set_strategy_running(True)
+    release_position()
+    for name in INDEX_WATCH:
+        repository.create_symbol(name, "5m", 500, 2.0, 2.0)
+        set_depth(name, 100, 100, 100.10)
+    test_index_window_math()
+    test_index_symbol_normalisation()
+    test_index_all_green_allows_buy()
+    test_index_mixed_blocks()
+    test_index_all_red_allows_sell_only()
+    test_index_green_blocks_sell()
+    test_index_doji_blocks()
+    test_index_waits_for_first_candle()
+    test_index_unpublished_candle_waits()
+    test_index_daily_and_login()
+    test_index_gate_off_when_empty()
+    test_index_api(app)
+    test_stress_fixes(app)
+
+
 def main() -> int:
     install_broker()
     app = create_app()
@@ -952,6 +1340,7 @@ def main() -> int:
         test_eod_square_off(open_trade)
         test_market_book_dashboard(app)
         test_api_surface(app, first_trade)
+        run_index_scanner_tests(app)
 
     total = len(PASSED) + len(FAILED)
     print(f"\n{'=' * 60}")

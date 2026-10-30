@@ -49,6 +49,12 @@
           <svg class="drawer__icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="M12 12 18.5 5.5"/><circle cx="12" cy="12" r="1" /></svg>
           Scanner
         </a>
+        <a href="{{ url_for('pages.index_scanner') }}"
+           class="drawer__link{% if active_page == 'index_scanner' %} is-active{% endif %}"
+           data-log-label="Nav: Index Scanner">
+          <svg class="drawer__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v3M7 17v3M17 6v3M17 15v3"/><rect x="5" y="7" width="4" height="10" rx="1"/><rect x="15" y="9" width="4" height="6" rx="1"/><path d="M3 21h18"/></svg>
+          Index Scanner
+        </a>
         <a href="{{ url_for('pages.order_logs') }}"
            class="drawer__link{% if active_page == 'orders' %} is-active{% endif %}"
            data-log-label="Nav: Order Logs">

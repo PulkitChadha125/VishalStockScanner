@@ -4,6 +4,7 @@ from app import market_tz
 from app.database import (
     app_log_row_to_dict,
     get_connection,
+    index_scanner_row_to_dict,
     order_row_to_dict,
     scanner_row_to_dict,
     symbol_row_to_dict,
@@ -244,6 +245,79 @@ def replace_all_scanner_symbols(rows: list[dict]) -> list[dict]:
             )
         conn.commit()
     return list_scanner_symbols()
+
+
+def list_index_scanner_symbols() -> list[dict]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM index_scanner_settings ORDER BY id ASC"
+        ).fetchall()
+    return [index_scanner_row_to_dict(r) for r in rows]
+
+
+def get_index_scanner_symbol(index_id: int) -> dict | None:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM index_scanner_settings WHERE id = ?",
+            (index_id,),
+        ).fetchone()
+    return index_scanner_row_to_dict(row) if row else None
+
+
+def find_index_scanner_symbol(symbol_name: str, time_frame: str) -> dict | None:
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT * FROM index_scanner_settings
+            WHERE symbol_name = ? COLLATE NOCASE AND time_frame = ?
+            """,
+            (symbol_name, time_frame),
+        ).fetchone()
+    return index_scanner_row_to_dict(row) if row else None
+
+
+def create_index_scanner_symbol(
+    symbol_name: str, display_name: str, time_frame: str
+) -> dict:
+    with get_connection() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO index_scanner_settings (symbol_name, display_name, time_frame)
+            VALUES (?, ?, ?)
+            """,
+            (symbol_name, display_name, time_frame),
+        )
+        conn.commit()
+        index_id = cur.lastrowid
+    return get_index_scanner_symbol(index_id)
+
+
+def update_index_scanner_symbol(
+    index_id: int, symbol_name: str, display_name: str, time_frame: str
+) -> dict | None:
+    with get_connection() as conn:
+        cur = conn.execute(
+            """
+            UPDATE index_scanner_settings
+            SET symbol_name = ?, display_name = ?, time_frame = ?
+            WHERE id = ?
+            """,
+            (symbol_name, display_name, time_frame, index_id),
+        )
+        conn.commit()
+        if cur.rowcount == 0:
+            return None
+    return get_index_scanner_symbol(index_id)
+
+
+def delete_index_scanner_symbol(index_id: int) -> bool:
+    with get_connection() as conn:
+        cur = conn.execute(
+            "DELETE FROM index_scanner_settings WHERE id = ?",
+            (index_id,),
+        )
+        conn.commit()
+        return cur.rowcount > 0
 
 
 def bootstrap_scanner_from_csv(csv_path) -> int:
@@ -808,10 +882,11 @@ def create_order_log(
     return order_row_to_dict(row)
 
 
-def list_app_logs() -> list[dict]:
+def list_app_logs(limit: int = 1000) -> list[dict]:
+    """Newest first. Capped: every click and engine event is logged, so the table only grows."""
     with get_connection() as conn:
         rows = conn.execute(
-            "SELECT * FROM app_logs ORDER BY id DESC"
+            "SELECT * FROM app_logs ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
     return [app_log_row_to_dict(r) for r in rows]
 

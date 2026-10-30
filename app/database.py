@@ -10,6 +10,8 @@ def init_db(database_path: Path) -> None:
     global _db_path
     _db_path = database_path
     with get_connection() as conn:
+        # WAL lets the API read while the engine writes; persists in the file.
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS symbol_settings (
@@ -76,6 +78,13 @@ def init_db(database_path: Path) -> None:
                 volume_difference REAL NOT NULL DEFAULT 0,
                 prev_close REAL,
                 prev_close_fetched_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS index_scanner_settings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol_name TEXT NOT NULL,
+                display_name TEXT NOT NULL DEFAULT '',
+                time_frame TEXT NOT NULL
             );
 
             INSERT OR IGNORE INTO strategy_settings (id, start_time, stop_time)
@@ -226,6 +235,20 @@ def init_db(database_path: Path) -> None:
         conn.execute(
             "UPDATE scanner_settings SET volume_difference = 0 WHERE volume_difference IS NULL"
         )
+        # One row per index + timeframe, so two simultaneous Adds cannot both land.
+        conn.execute(
+            """
+            DELETE FROM index_scanner_settings WHERE id NOT IN (
+                SELECT MIN(id) FROM index_scanner_settings GROUP BY symbol_name, time_frame
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_index_scanner_symbol_tf
+            ON index_scanner_settings (symbol_name, time_frame)
+            """
+        )
         conn.commit()
 
 
@@ -233,7 +256,9 @@ def init_db(database_path: Path) -> None:
 def get_connection():
     if _db_path is None:
         raise RuntimeError("Database not initialized. Call init_db first.")
-    conn = sqlite3.connect(_db_path)
+    # Engine thread, scheduler and API requests write concurrently; wait for the
+    # lock instead of failing with "database is locked" after the 5s default.
+    conn = sqlite3.connect(_db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         yield conn
@@ -255,6 +280,15 @@ def scanner_row_to_dict(row: sqlite3.Row) -> dict:
         "prev_close_fetched_at": (
             row["prev_close_fetched_at"] if "prev_close_fetched_at" in keys else None
         ),
+    }
+
+
+def index_scanner_row_to_dict(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "symbol_name": row["symbol_name"],
+        "display_name": row["display_name"] or row["symbol_name"],
+        "time_frame": row["time_frame"],
     }
 
 
@@ -341,6 +375,7 @@ def trade_row_to_dict(row: sqlite3.Row) -> dict:
         "vwap_band_low": details.get("vwap_band_low"),
         "vwap_band_high": details.get("vwap_band_high"),
         "vwap_band_passed": details.get("vwap_band_passed"),
+        "index_gate": details.get("index_gate"),
         "entry_limit_price": details.get("entry_limit_price"),
         "entry_order_type": details.get("entry_order_type"),
         "stop_loss_pct": details.get("stop_loss_pct"),

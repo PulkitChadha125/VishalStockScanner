@@ -11,6 +11,8 @@ const toast = document.getElementById("toast");
 
 let editingId = null;
 let statusTimer = null;
+let statusInFlight = false;
+let statusQueued = false;
 
 function showToast(message) {
   if (typeof window.showAppToast === "function") {
@@ -137,6 +139,11 @@ function getFormPayload() {
 }
 
 async function loadStatus() {
+  if (statusInFlight) {
+    statusQueued = true; // refresh again once the pending one returns
+    return;
+  }
+  statusInFlight = true;
   try {
     const res = await fetch(STATUS_URL);
     if (!res.ok) throw new Error("status failed");
@@ -146,6 +153,12 @@ async function loadStatus() {
     document.getElementById("scanner-updated").textContent = `Updated: ${data.updated_at || "—"}`;
   } catch {
     showToast("Could not load scanner status.");
+  } finally {
+    statusInFlight = false;
+    if (statusQueued) {
+      statusQueued = false;
+      loadStatus();
+    }
   }
 }
 
@@ -246,7 +259,9 @@ modal.querySelectorAll("[data-close-modal]").forEach((el) => {
 });
 
 loadStatus();
-statusTimer = setInterval(loadStatus, 3000);
+statusTimer = setInterval(() => {
+  if (!document.hidden) loadStatus();
+}, 3000);
 
 window.addEventListener("beforeunload", () => {
   if (statusTimer) clearInterval(statusTimer);

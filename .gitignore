@@ -1,3 +1,6 @@
 .venv/
 __pycache__/
 FyersCredentials.csv
+# SQLite WAL side files
+data/*.db-wal
+data/*.db-shm

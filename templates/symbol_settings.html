@@ -110,13 +110,16 @@
       <div>
         <h2 class="market-book__title"><span class="live-dot" aria-hidden="true"></span>Live order book totals</h2>
         <p class="market-book__subtitle">
-          All three must pass on the same tick: scanner majority, watchlist
-          depth (buy/sell qty vs volume diff), then the VWAP entry pocket
+          All must pass on the same tick: scanner majority, watchlist
+          depth (buy/sell qty vs volume diff), the VWAP entry pocket
           (range down / range up) plus previous close vs VWAP if the switch
-          is on. Session hours
+          is on, and finally the index candle colour. Session hours
           <span id="market-book-hours">—</span>.
         </p>
-        <p class="market-book__scanner" id="market-book-scanner">Scanner: —</p>
+        <div class="market-book__gates">
+          <p class="market-book__scanner" id="market-book-scanner">Scanner: —</p>
+          <p class="market-book__scanner market-book__index" id="market-book-index" data-side="none">Index: —</p>
+        </div>
       </div>
       <span class="market-book__updated" id="market-book-updated">—</span>
     </header>

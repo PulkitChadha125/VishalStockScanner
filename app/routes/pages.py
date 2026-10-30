@@ -19,6 +19,14 @@ def scanner_settings():
     )
 
 
+@pages_bp.route("/index-scanner")
+def index_scanner():
+    return render_template(
+        "index_scanner.html",
+        active_page="index_scanner",
+    )
+
+
 @pages_bp.route("/order-logs")
 def order_logs():
     return render_template(

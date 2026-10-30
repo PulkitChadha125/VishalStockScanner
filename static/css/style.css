@@ -376,10 +376,13 @@ body.drawer-open {
 }
 
 .app {
-  max-width: 1400px;
-  margin: 0 auto;
+  width: 100%;
+  max-width: none;
+  margin: 0;
   padding: 2.25rem 2rem 3.5rem;
-  animation: rise 0.5s var(--ease) both;
+  /* backwards, not both: a transform left filling after the animation makes
+     .app the containing block for position:fixed modals, so they scroll away. */
+  animation: rise 0.5s var(--ease) backwards;
 }
 
 @keyframes rise {
@@ -2136,5 +2139,217 @@ input[type="time"]::-webkit-calendar-picker-indicator {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+/* ═══ Index Scanner ═════════════════════════════════════════════════════ */
+
+.tag--warn {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-color: rgba(251, 191, 36, 0.3);
+}
+
+.field__note {
+  margin: 0.4rem 0 0;
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.index-reason {
+  margin: -0.4rem 0 1.4rem;
+  padding: 0.6rem 0.9rem;
+  font-family: var(--mono);
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--text-dim);
+  border-radius: var(--radius-sm);
+}
+
+.index-reason[data-side="BUY"] {
+  color: var(--buy);
+  border-left-color: var(--buy);
+}
+
+.index-reason[data-side="SELL"] {
+  color: var(--sell);
+  border-left-color: var(--sell);
+}
+
+.index-reason[data-side="none"] {
+  color: var(--warn);
+  border-left-color: var(--warn);
+}
+
+.index-cell {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.index-cell strong {
+  font-family: var(--font);
+  font-size: 0.9rem;
+  color: var(--text);
+}
+
+.index-cell__symbol {
+  font-size: 0.68rem;
+  color: var(--text-dim);
+}
+
+.index-colour {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.3rem;
+}
+
+.index-colour__note {
+  font-size: 0.68rem;
+  color: var(--text-muted);
+  white-space: normal;
+  min-width: 9rem;
+  max-width: 18rem;
+}
+
+#index-table tbody tr[data-status="green"] td:first-child {
+  box-shadow: inset 3px 0 0 var(--buy);
+}
+
+#index-table tbody tr[data-status="red"] td:first-child {
+  box-shadow: inset 3px 0 0 var(--sell);
+}
+
+.market-book__gates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.market-book__index {
+  color: var(--text-muted);
+  background: var(--surface);
+  border-color: var(--border);
+}
+
+.market-book__index[data-side="BUY"] {
+  color: var(--buy);
+  background: var(--buy-soft);
+  border-color: rgba(52, 211, 153, 0.3);
+}
+
+.market-book__index[data-side="SELL"] {
+  color: var(--sell);
+  background: var(--sell-soft);
+  border-color: rgba(251, 113, 133, 0.3);
+}
+
+/* Phones: each index row becomes a labelled card instead of a wide table. */
+@media (max-width: 768px) {
+  .table-wrap--cards {
+    overflow: visible;
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .data-table--cards thead {
+    display: none;
+  }
+
+  .data-table--cards,
+  .data-table--cards tbody,
+  .data-table--cards tr,
+  .data-table--cards td {
+    display: block;
+    width: 100%;
+  }
+
+  .data-table--cards tbody tr {
+    margin-bottom: 0.85rem;
+    padding: 0.35rem 0;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
+
+  .data-table--cards tbody tr.empty-row {
+    padding: 0;
+  }
+
+  .data-table--cards tbody tr[data-status="green"] {
+    border-left: 3px solid var(--buy);
+  }
+
+  .data-table--cards tbody tr[data-status="red"] {
+    border-left: 3px solid var(--sell);
+  }
+
+  .table-wrap .data-table--cards th:first-child,
+  .table-wrap .data-table--cards td:first-child,
+  #index-table tbody tr[data-status] td:first-child {
+    position: static;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  .data-table--cards td {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    padding: 0.5rem 1rem;
+    white-space: normal;
+    text-align: right;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .data-table--cards td:last-child {
+    border-bottom: 0;
+  }
+
+  .data-table--cards td[data-label]::before {
+    content: attr(data-label);
+    flex: 0 0 auto;
+    font-family: var(--mono);
+    font-size: 0.62rem;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    text-align: left;
+  }
+
+  .data-table--cards td:first-child {
+    padding-top: 0.75rem;
+    padding-bottom: 0.75rem;
+  }
+
+  .data-table--cards .index-cell,
+  .data-table--cards .index-colour {
+    align-items: flex-end;
+    text-align: right;
+  }
+
+  .data-table--cards .col-actions {
+    justify-content: stretch;
+  }
+
+  .data-table--cards .col-actions .action-group {
+    width: 100%;
+  }
+
+  .data-table--cards .col-actions .btn {
+    flex: 1 1 0;
+  }
+
+  .data-table--cards .empty-row td {
+    display: block;
+    text-align: center;
+    padding: 1.5rem 1rem;
   }
 }

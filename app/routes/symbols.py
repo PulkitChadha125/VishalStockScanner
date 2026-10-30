@@ -2,7 +2,14 @@ from datetime import datetime
 
 from flask import Blueprint, Response, jsonify, request
 
-from app import fyers_service, market_tz, repository, scanner_service, strategy_engine
+from app import (
+    fyers_service,
+    index_scanner_service,
+    market_tz,
+    repository,
+    scanner_service,
+    strategy_engine,
+)
 from app.symbols_csv import parse_symbols_csv, symbols_to_csv
 
 symbols_bp = Blueprint("symbols", __name__)
@@ -125,6 +132,17 @@ def _empty_scanner() -> dict:
     }
 
 
+def _empty_index_gate() -> dict:
+    return {
+        "allowed_signal": None,
+        "skipped": True,
+        "total": 0,
+        "green_count": 0,
+        "red_count": 0,
+        "reason": "No indexes configured - index gate is off",
+    }
+
+
 def _symbol_book_row(
     sym: dict,
     *,
@@ -135,6 +153,7 @@ def _symbol_book_row(
     can_trade: bool,
     strategy_running: bool,
     already_traded_today: bool = False,
+    index_gate: dict | None = None,
 ) -> dict:
     name = sym["symbol_name"]
     depth = fyers_service.get_market_depth(name)
@@ -191,6 +210,14 @@ def _symbol_book_row(
                 f"Scanner majority is {scanner_bias or '—'} — {signal} blocked"
             )
 
+    index_gate = index_gate or _empty_index_gate()
+    index_ok = bool(
+        signal
+        and (index_gate["skipped"] or index_gate["allowed_signal"] == signal)
+    )
+    if signal and scanner_ok and vwap_signal and not index_ok:
+        vwap_reason = f"Index candles: {index_gate['reason']} ({signal} blocked)"
+
     if already_traded_today:
         vwap_reason = "Already traded today"
 
@@ -198,6 +225,7 @@ def _symbol_book_row(
         signal
         and vwap_signal
         and scanner_ok
+        and index_ok
         and can_trade
         and strategy_running
         and not already_traded_today
@@ -222,6 +250,7 @@ def _symbol_book_row(
         "vwap_ok": vwap_ok,
         "vwap_reason": vwap_reason,
         "scanner_ok": scanner_ok,
+        "index_ok": index_ok,
         "trade_ready": trade_ready,
         "already_traded_today": already_traded_today,
         "cache_age_sec": depth.get("cache_age_sec"),
@@ -248,6 +277,7 @@ def market_book_snapshot():
                 "now": market_tz.now_ist().strftime("%H:%M"),
                 "updated_at": market_tz.now_ist().strftime("%H:%M:%S"),
                 "scanner": _empty_scanner(),
+                "index_gate": _empty_index_gate(),
                 "symbols": [],
                 "error": "dashboard_read_failed",
             }
@@ -269,6 +299,7 @@ def _market_book_response():
         "now": session.get("now") or "",
         "updated_at": market_tz.now_ist().strftime("%H:%M:%S"),
         "scanner": _empty_scanner(),
+        "index_gate": _empty_index_gate(),
         "symbols": [{"symbol_name": s["symbol_name"], "status": "waiting"} for s in symbols],
         "strategy_running": False,
         "can_take_trades": False,
@@ -313,6 +344,24 @@ def _market_book_response():
         "is_neutral": scanner_bias is None and not scanner_skipped,
     }
 
+    try:
+        index_allowed, index_info = index_scanner_service.get_index_bias()
+        index_gate = {
+            "allowed_signal": index_allowed,
+            "skipped": bool(index_info.get("skipped")),
+            "total": index_info.get("total", 0),
+            "green_count": index_info.get("green_count", 0),
+            "red_count": index_info.get("red_count", 0),
+            "reason": index_info.get("reason") or "",
+        }
+    except Exception as exc:
+        print(f"[MARKET-BOOK] index gate failed: {exc}", flush=True)
+        index_gate = {
+            **_empty_index_gate(),
+            "skipped": False,
+            "reason": "Index status unavailable",
+        }
+
     if not strategy_running:
         trade_block_reason = "Strategy is stopped — click Start to take trades"
     elif open_symbol:
@@ -341,6 +390,7 @@ def _market_book_response():
                     can_trade=can_trade,
                     strategy_running=strategy_running,
                     already_traded_today=sym["symbol_name"].upper() in traded_today,
+                    index_gate=index_gate,
                 )
             )
         except Exception as exc:
@@ -356,6 +406,7 @@ def _market_book_response():
         {
             "connected": True,
             "scanner": scanner_summary,
+            "index_gate": index_gate,
             "symbols": rows,
             "strategy_running": strategy_running,
             "can_take_trades": can_trade and strategy_running and not open_symbol,

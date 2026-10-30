@@ -130,3 +130,5 @@
 {"level":"ERROR","location":"[get_call:169] fyersModel","message":{"API":"/depth","Error":{"message":"request limit reached","code":429,"s":"error"}},"timestamp":"2026-09-25 14:47:50,035+0530","service":"FyersAPI"}
 {"level":"ERROR","location":"[get_call:169] fyersModel","message":{"API":"/quotes","Error":{"message":"request limit reached","code":429,"s":"error"}},"timestamp":"2026-09-25 14:47:51,097+0530","service":"FyersAPI"}
 {"level":"ERROR","location":"[get_call:169] fyersModel","message":{"API":"/depth","Error":{"code":-300,"message":"Please provide a valid symbol","s":"error"}},"timestamp":"2026-09-25 14:48:12,765+0530","service":"FyersAPI"}
+{"level":"ERROR","location":"[get_call:169] fyersModel","message":{"API":"/depth","Error":{"code":-300,"message":"Please provide a valid symbol","s":"error"}},"timestamp":"2026-10-30 14:25:09,688+0530","service":"FyersAPI"}
+{"level":"ERROR","location":"[get_call:169] fyersModel","message":{"API":"/depth","Error":{"code":-300,"message":"Please provide a valid symbol","s":"error"}},"timestamp":"2026-10-30 14:25:31,685+0530","service":"FyersAPI"}
