@@ -98,10 +98,17 @@ from `STRATEGY.md`, `STRATEGY.md` is right.
 
 - **Nothing from 25 Dec 2026 has run against live FYERS.** First run: very small quantity,
   watching the FYERS terminal.
-- Stop loss orders have a limit 0.10 % past the trigger. If price jumps past it, the order
-  stays unfilled and the app does not step in until another exit fires. Offered, not decided.
-  In the 60-day simulation 13 of 334 trades were still open past their stop at stop time
-  (the simulation uses sudden 3 % jumps, so real markets should show fewer).
+- **Waiting for the client's decision: do not change the stop loss until the owner says so.**
+  Today it is a stop-limit (SL-L) that our code sends right after the fill, with the limit
+  0.10 % past the trigger. If price jumps past the limit it stays unfilled, and the app sends
+  nothing else until the price returns, the index exit fires, or stop time. In the 60-day
+  simulation 13 of 334 trades were still open past their stop at stop time (it uses sudden
+  3 % jumps, so real markets should show fewer). Proposed:
+  1. send a stop loss *market* order (FYERS type 3, which has Market Price Protection);
+  2. as a backup, if price is past the stop for 3 s and shares are unsold, cancel, sell at
+     market and retry until confirmed.
+- Confirm that FYERS accepts orders from this API app. The local log shows five refusals
+  between 2 and 18 June 2026: "Algo orders are not allowed from this app". None since.
 - An entry rejected by FYERS does not lock the stock, so it can be tried again every tick.
 - With VWAP off, an entry that never fills has no time limit.
 - Check in market hours whether the WebSocket sends full buy/sell totals.
