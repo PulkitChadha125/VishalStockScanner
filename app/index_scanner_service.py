@@ -13,6 +13,12 @@ Anything else (mixed, doji, first candle of the day not closed yet, candle not
 published by Fyers yet, no data) -> no entry.
 No indexes configured -> the gate is off.
 
+The exit filter is a second, separate list of indexes. It closes an open BUY when
+all of them are RED, an open SELL when all are GREEN, using only candles that
+closed after the entry filled. Two locks stop repeated entry/exit: after an index
+exit no entry is sent until an entry index closes a new candle, and an entry is
+never sent while all exit indexes are against it.
+
 Candles are aligned to the NSE session open (09:15 IST). The history API is
 called once per index when a new candle closes; the result is cached until the
 next close. A candle Fyers has not published yet is retried every few seconds
@@ -110,7 +116,7 @@ ERROR_RETRY_SEC = 5.0
 
 _cache: dict[tuple[str, str], dict] = {}
 _cache_lock = threading.Lock()
-_last_logged_result: str | None = None
+_last_logged_result: dict[str, str] = {}  # per filter
 
 
 # --------------------------------------------------------------------------
@@ -139,6 +145,11 @@ def display_name_for(symbol: str) -> str:
 
 def is_valid_timeframe(time_frame: str) -> bool:
     return (time_frame or "").strip().lower() in INDEX_TIMEFRAME_MINUTES
+
+
+def is_valid_exit_timeframe(time_frame: str) -> bool:
+    """1d is excluded: its candle never closes during a trade."""
+    return INDEX_TIMEFRAME_MINUTES.get((time_frame or "").strip().lower()) is not None
 
 
 def timeframe_options() -> list[dict]:
@@ -471,85 +482,168 @@ def _public_row(row: dict) -> dict:
     return {k: v for k, v in row.items() if k not in ("api_request", "api_response")}
 
 
-def get_index_bias(now: datetime | None = None) -> tuple[str | None, dict]:
-    """
-    (allowed_signal, details). allowed_signal is BUY when every index is green,
-    SELL when every index is red, otherwise None. details["skipped"] is True
-    when no index is configured.
-    """
-    global _last_logged_result
-
-    symbols = repository.list_index_scanner_symbols()
-    _prune_cache(symbols)
-    if not symbols:
-        return None, {
-            "total": 0,
-            "skipped": True,
-            "allowed_signal": None,
-            "green_count": 0,
-            "red_count": 0,
-            "other_count": 0,
-            "reason": "No indexes configured - index gate is off",
-            "symbols": [],
-        }
-
+def _colour_summary(purpose: str, now: datetime | None) -> tuple[str | None, dict]:
+    """("green" | "red" | None, details). A colour only when every index shows it."""
+    symbols = repository.list_index_scanner_symbols(purpose)
+    _prune_cache(repository.list_index_scanner_symbols(None))
     rows = [evaluate_index(s, now) for s in symbols]
     green = sum(1 for r in rows if r["status"] == "green")
     red = sum(1 for r in rows if r["status"] == "red")
     total = len(rows)
+    colour = None
+    if total and green == total:
+        colour = "green"
+    elif total and red == total:
+        colour = "red"
 
-    if green == total:
-        allowed = "BUY"
-        reason = "All index candles green - BUY only"
-    elif red == total:
-        allowed = "SELL"
-        reason = "All index candles red - SELL only"
+    pending = [r["display_name"] for r in rows if r["status"] not in ("green", "red")]
+    if pending:
+        undecided = "Waiting / no colour: " + ", ".join(pending)
     else:
-        allowed = None
-        pending = [r["display_name"] for r in rows if r["status"] not in ("green", "red")]
-        if pending:
-            reason = "Waiting / no colour: " + ", ".join(pending)
-        else:
-            reason = f"Mixed colours ({green} green / {red} red) - no trade"
-
-    details = {
+        undecided = f"Mixed colours ({green} green / {red} red)"
+    return colour, {
         "total": total,
-        "skipped": False,
-        "allowed_signal": allowed,
+        "skipped": total == 0,
+        "allowed_signal": None,
         "green_count": green,
         "red_count": red,
         "other_count": total - green - red,
-        "reason": reason,
+        "reason": undecided,
         "symbols": [_public_row(r) for r in rows],
     }
 
-    result_key = allowed or "NONE"
-    if result_key != _last_logged_result:
-        _last_logged_result = result_key
-        summary = ", ".join(
-            f"{r['display_name']} {r['time_frame']}={r['status'].upper()}" for r in rows
-        )
-        print(f"[INDEX] Result -> {result_key}: {summary}", flush=True)
-        try:
-            repository.create_app_log(
-                "index_scanner",
-                f"Index scanner result: {result_key} ({reason})",
-                page_path="/index-scanner",
-                details={"symbols": details["symbols"]},
-            )
-        except Exception:
-            pass
 
+def _log_result(purpose: str, result: str, details: dict) -> None:
+    if _last_logged_result.get(purpose) == result:
+        return
+    _last_logged_result[purpose] = result
+    summary = ", ".join(
+        f"{r['display_name']} {r['time_frame']}={r['status'].upper()}"
+        for r in details["symbols"]
+    )
+    label = "Exit filter result" if purpose == "exit" else "Result"
+    print(f"[INDEX] {label} -> {result}: {summary}", flush=True)
+    try:
+        repository.create_app_log(
+            "index_scanner",
+            f"Index {'exit filter' if purpose == 'exit' else 'scanner'} result: "
+            f"{result} ({details['reason']})",
+            page_path="/index-scanner",
+            details={"symbols": details["symbols"]},
+        )
+    except Exception:
+        pass
+
+
+def get_index_bias(now: datetime | None = None) -> tuple[str | None, dict]:
+    """
+    Entry filter colours only: (allowed_signal, details). BUY when every index is
+    green, SELL when every index is red, otherwise None. details["skipped"] is True
+    when no index is configured.
+    """
+    colour, details = _colour_summary("entry", now)
+    if details["skipped"]:
+        details["reason"] = "No indexes configured - index gate is off"
+        return None, details
+    allowed = {"green": "BUY", "red": "SELL"}.get(colour)
+    if allowed:
+        details["reason"] = f"All index candles {colour} - {allowed} only"
+    elif not details["other_count"]:
+        details["reason"] += " - no trade"
+    details["allowed_signal"] = allowed
+    _log_result("entry", allowed or "NONE", details)
+    return allowed, details
+
+
+def get_exit_bias(now: datetime | None = None) -> tuple[str | None, dict]:
+    """
+    Exit filter colours: (closes, details). closes is the side of trade the exit
+    indexes are against: BUY when all are red, SELL when all are green.
+    """
+    colour, details = _colour_summary("exit", now)
+    if details["skipped"]:
+        details["reason"] = "No exit indexes configured - index exit is off"
+        return None, details
+    closes = {"red": "BUY", "green": "SELL"}.get(colour)
+    if closes:
+        details["reason"] = (
+            f"All exit candles {colour} - closes an open {closes} trade, "
+            f"blocks new {closes} entries"
+        )
+    else:
+        details["reason"] += " - open trade is kept"
+    details["closes_side"] = closes
+    _log_result("exit", f"CLOSE {closes}" if closes else "NONE", details)
+    return closes, details
+
+
+# --------------------------------------------------------------------------
+# Entry decision (colours + the two locks that stop entry/exit/entry/exit)
+# --------------------------------------------------------------------------
+def _closed_after(row: dict, moment: str) -> bool:
+    """Did this row's candle close after moment ("YYYY-MM-DD HH:MM:SS", IST)?"""
+    if row.get("status") not in ("green", "red", "doji") or not row.get("candle_end"):
+        return False  # no candle, or a daily candle (always a previous session)
+    return f"{row['candle_date']} {row['candle_end']}:00" > moment
+
+
+def _entry_lock(signal: str, details: dict, now: datetime | None) -> str | None:
+    """Why this entry must wait although the entry colours match, or None."""
+    exited_at = repository.last_index_exit_at()
+    rows = details["symbols"]
+    if exited_at and rows and not any(_closed_after(r, exited_at) for r in rows):
+        return (
+            f"Locked after the index exit at {exited_at[11:16]} until an entry "
+            "index closes a new candle"
+        )
+    closes, _ = get_exit_bias(now)
+    if closes == signal:
+        colour = "red" if signal == "BUY" else "green"
+        return f"All exit indexes are {colour}, against a {signal}"
+    return None
+
+
+def get_entry_permission(now: datetime | None = None) -> tuple[str | None, dict]:
+    """What the pages show: the entry colours with the locks applied."""
+    allowed, details = get_index_bias(now)
+    lock = _entry_lock(allowed, details, now) if allowed else None
+    if lock:
+        return None, {
+            **details, "allowed_signal": None, "blocked_by": lock, "reason": lock,
+        }
     return allowed, details
 
 
 def evaluate_index_gate(signal: str, now: datetime | None = None) -> tuple[bool, dict]:
-    """True when the entry signal matches every index's last closed candle."""
+    """True when an entry on this side may be sent right now."""
     allowed, details = get_index_bias(now)
-    if details.get("skipped"):
-        return True, {**details, "signal": signal, "passed": True}
-    passed = allowed is not None and allowed == signal
-    return passed, {**details, "signal": signal, "passed": passed}
+    details = {**details, "signal": signal, "passed": False}
+    if not details["skipped"] and allowed != signal:
+        return False, details
+    lock = _entry_lock(signal, details, now)
+    if lock:
+        return False, {**details, "blocked_by": lock}
+    details["passed"] = True
+    return True, details
+
+
+def evaluate_index_exit(
+    side_label: str, entered_at: str, now: datetime | None = None
+) -> tuple[bool, dict]:
+    """
+    True when every exit index is against this trade, judged only on candles that
+    closed after the entry filled.
+    """
+    closes, details = get_exit_bias(now)
+    hit = closes == side_label and all(
+        _closed_after(r, entered_at) for r in details["symbols"]
+    )
+    return hit, details
+
+
+def now_text() -> str:
+    """Current IST time in the format the candle comparisons use."""
+    return _now().astimezone(IST).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def gate_snapshot(details: dict) -> dict:

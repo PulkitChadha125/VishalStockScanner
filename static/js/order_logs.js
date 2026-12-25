@@ -198,6 +198,7 @@ function exitReasonLabel(reason) {
     UNFILLED: "Limit cancelled",
     TARGET: "Target",
     EOD: "Time exit",
+    INDEX_EXIT: "Index exit",
     SESSION: "Session stopped",
     MANUAL: "Session stopped",
     STOP: "Session stopped",
@@ -308,6 +309,31 @@ function fillExitLegs(trade) {
   }
 }
 
+function indexCandlesText(gate) {
+  if (!gate) return "—";
+  if (gate.skipped) return "Off (no indexes)";
+  return (gate.symbols || [])
+    .map((r) => {
+      const when = r.candle_start ? `${r.candle_start}–${r.candle_end}` : r.candle_date || "";
+      return `${r.display_name} ${r.time_frame} ${when} ${String(r.status).toUpperCase()}`;
+    })
+    .join(" · ");
+}
+
+function fillBrokerOrders(orders) {
+  const section = document.getElementById("detail-orders-section");
+  if (!section) return;
+  section.hidden = orders.length === 0;
+  document.getElementById("detail-orders").textContent = orders
+    .map((o) => {
+      const side = o.side === 1 ? "BUY" : "SELL";
+      const price = o.avg_price != null ? ` @ ${formatNum(o.avg_price)}` : "";
+      const note = o.message ? ` (${o.message})` : "";
+      return `${o.client_key}  ${side} ${o.order_type}  ${o.status}  filled ${o.filled_qty}/${o.quantity}${price}${note}`;
+    })
+    .join("\n");
+}
+
 function fillTradeModal(trade) {
   detailTitle.textContent = `${trade.symbol_name} — ${trade.side}`;
   if (detailEntryLtp) {
@@ -333,21 +359,9 @@ function fillTradeModal(trade) {
       detailVwapBand.textContent = "—";
     }
   }
-  if (detailIndexGate) {
-    const gate = trade.index_gate;
-    if (!gate) {
-      detailIndexGate.textContent = "—";
-    } else if (gate.skipped) {
-      detailIndexGate.textContent = "Off (no indexes)";
-    } else {
-      detailIndexGate.textContent = (gate.symbols || [])
-        .map((r) => {
-          const when = r.candle_start ? `${r.candle_start}–${r.candle_end}` : r.candle_date || "";
-          return `${r.display_name} ${r.time_frame} ${when} ${String(r.status).toUpperCase()}`;
-        })
-        .join(" · ");
-    }
-  }
+  if (detailIndexGate) detailIndexGate.textContent = indexCandlesText(trade.index_gate);
+  const detailIndexExit = document.getElementById("detail-index-exit");
+  if (detailIndexExit) detailIndexExit.textContent = indexCandlesText(trade.index_exit_gate);
   detailEntryPrice.textContent = formatNum(trade.entry_price);
   if (detailEntryOrderType) {
     detailEntryOrderType.textContent = trade.entry_order_type || "MARKET";
@@ -401,6 +415,7 @@ function fillTradeModal(trade) {
     detailBookSell.textContent = formatNum(trade.book_sell_qty);
   }
   fillExitLegs(trade);
+  fillBrokerOrders(trade.broker_orders || []);
 
   detailEntryRequest.textContent = formatJson(trade.entry_api_request);
   detailEntryResponse.textContent = formatJson(trade.entry_api_response);

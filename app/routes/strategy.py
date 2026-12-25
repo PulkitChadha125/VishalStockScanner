@@ -180,6 +180,11 @@ def start_strategy():
     # Clear stale DB "running" flag if engine thread is not alive
     strategy_engine.get_engine_status()
 
+    if strategy_engine.is_closing():
+        return jsonify(
+            {"error": "Still closing the previous position. Wait until it is flat."}
+        ), 400
+
     if strategy_engine.is_engine_running():
         return jsonify(
             {"error": "Strategy is already running. Click Stop first."}
@@ -249,30 +254,24 @@ def start_strategy():
 @strategy_bp.route("/stop", methods=["POST"])
 def stop_strategy():
     strategy_engine.get_engine_status()
-    was_running = strategy_engine.is_engine_running()
-    extra_details: dict = {}
+    closed_stale = repository.finalize_stale_open_trades()
+    extra_details = {"stale_closed_trade_ids": closed_stale} if closed_stale else None
 
-    if was_running:
-        strategy_engine.stop(square_off=True)
-    else:
-        closed_today = strategy_engine.square_off_all_open_trades("SESSION")
-        closed_stale = repository.finalize_stale_open_trades()
-        if closed_today or closed_stale:
-            extra_details = {
-                "today_closed_trade_ids": closed_today,
-                "stale_closed_trade_ids": closed_stale,
-            }
-        repository.set_strategy_running(False)
-        strategy_engine.reset_session_state()
-
-    fyers_service.reset_session_state()
-    repository.set_api_connected(False)
+    # Logs out by itself once flat; stays connected and retrying if an exit failed.
+    stopped, problem = strategy_engine.stop(square_off=True, logout_when_flat=True)
     strategy_scheduler.on_manual_stop()
+    if not stopped:
+        return jsonify(
+            {
+                **strategy_engine.get_engine_status(),
+                "message": f"NOT stopped yet, position still open. {problem}",
+            }
+        )
 
     status = strategy_engine.get_engine_status()
     _log(
         "Strategy stopped — session reset (API disconnected, feeds cleared)",
-        extra_details or None,
+        extra_details,
     )
     return jsonify(
         {

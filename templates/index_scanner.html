@@ -7,7 +7,7 @@
   <p class="header__eyebrow">Control / Index candle gate</p>
   <h1>Index Scanner</h1>
   <p class="header__subtitle">
-    Last check before an entry is sent — every index's last closed candle must be green for a BUY, or red for a SELL
+    Entry filter decides when a trade may open. Exit filter closes an open trade early. Each has its own indexes and timeframes
   </p>
 </header>
 
@@ -26,7 +26,7 @@
   </div>
   <p class="strategy-bar__hint">
     Each index uses its own timeframe. Candles start at 09:15 IST; an index waits until its first candle of the day has closed.
-    Mixed colours, a doji (close = open) or a candle not yet published by Fyers means no entry. With no indexes added the gate is off.
+    Mixed colours, a doji (close = open) or a candle not yet published by Fyers means nothing happens: no entry, no exit.
   </p>
 </section>
 
@@ -57,10 +57,11 @@
   <p class="index-reason" id="index-reason" hidden></p>
 
   <section class="toolbar toolbar--symbols">
-    <h2 class="section-title">Index list</h2>
-    <button type="button" id="btn-add-index" class="btn btn--primary" data-log-label="Click: Add Index">+ Add Index</button>
+    <h2 class="section-title">Entry filter</h2>
+    <button type="button" id="btn-add-index" class="btn btn--primary" data-log-label="Click: Add Entry Index">+ Add Entry Index</button>
     <span class="toolbar__meta" id="index-updated">Updated: —</span>
   </section>
+  <p class="index-help">All green allows BUY only. All red allows SELL only. With no indexes here, this filter is off.</p>
 
   <section class="table-wrap table-wrap--cards">
     <table class="data-table data-table--cards" id="index-table">
@@ -78,7 +79,40 @@
       </thead>
       <tbody id="index-tbody">
         <tr class="empty-row" id="index-empty-row">
-          <td colspan="8">No indexes yet — the index gate is off. Click &quot;Add Index&quot; to add one.</td>
+          <td colspan="8">No entry indexes yet — the entry filter is off. Click &quot;Add Entry Index&quot; to add one.</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section class="toolbar toolbar--symbols index-exit-toolbar">
+    <h2 class="section-title">Exit filter</h2>
+    <button type="button" id="btn-add-exit-index" class="btn btn--primary" data-log-label="Click: Add Exit Index">+ Add Exit Index</button>
+    <span class="toolbar__meta" id="exit-signal"></span>
+  </section>
+  <p class="index-help">
+    All red closes an open BUY. All green closes an open SELL. Only candles that close after the entry count.
+    Target and stop loss stay active. After an index exit, no new trade opens until an entry index closes a new candle.
+  </p>
+  <p class="index-reason" id="exit-reason" hidden></p>
+
+  <section class="table-wrap table-wrap--cards">
+    <table class="data-table data-table--cards" id="exit-table">
+      <thead>
+        <tr>
+          <th>Index</th>
+          <th>Timeframe</th>
+          <th>Last closed candle</th>
+          <th>Open</th>
+          <th>Close</th>
+          <th>Colour</th>
+          <th>Next check</th>
+          <th class="col-actions">Actions</th>
+        </tr>
+      </thead>
+      <tbody id="exit-tbody">
+        <tr class="empty-row" id="exit-empty-row">
+          <td colspan="8">No exit indexes yet — trades close on target, stop loss or stop time only. Click &quot;Add Exit Index&quot; to add one.</td>
         </tr>
       </tbody>
     </table>

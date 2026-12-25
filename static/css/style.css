@@ -540,6 +540,21 @@ body.drawer-open {
   margin-left: auto;
 }
 
+.strategy-bar__alert {
+  margin: 0.75rem 0 0;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--danger);
+  border-radius: 6px;
+  color: var(--danger-hover);
+  font-size: 0.85rem;
+  line-height: 1.45;
+  white-space: pre-line;
+}
+
+.strategy-bar__alert[hidden] {
+  display: none;
+}
+
 .strategy-bar__hint {
   margin: 0.75rem 0 0;
   padding-top: 0.65rem;
@@ -2156,6 +2171,15 @@ input[type="time"]::-webkit-calendar-picker-indicator {
   color: var(--text-muted);
 }
 
+.index-help {
+  margin: -0.4rem 0 1rem;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+.index-exit-toolbar {
+  margin-top: 2.5rem;
+}
 .index-reason {
   margin: -0.4rem 0 1.4rem;
   padding: 0.6rem 0.9rem;

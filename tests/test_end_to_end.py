@@ -111,6 +111,7 @@ class FakeBroker:
             "stop_price": prices.get("stop_price", 0),
             "order_type": kind,
             "message": "",
+            "order_tag": prices.get("key", ""),
         }
         self.placed.append(
             {"id": order_id, "kind": kind, "side": side, "qty": qty, **prices}
@@ -139,9 +140,25 @@ class FakeBroker:
         self.cancelled.clear()
 
     # ---- order API ----
-    def place_market_order(self, symbol_name: str, side: int, quantity: int = 1) -> dict:
+    @staticmethod
+    def _kind(key: str) -> str:
+        return "entry" if "ENTRY" in key else "target" if "TARGET" in key else key
+
+    def fetch_order_book(self) -> dict:
+        return {"orders": list(self.book.values())}
+
+    def fetch_net_position(self, symbol_name: str) -> dict:
+        return {"ok": True, "found": False, "net": 0.0, "buy_qty": 0.0, "sell_qty": 0.0}
+
+    def modify_order_price(self, order_id: str, limit_price: float) -> dict:
+        self.book[order_id]["limit_price"] = limit_price
+        return {"request": {"id": order_id}, "response": {"s": "ok", "code": 1102}}
+
+    def place_market_order(
+        self, symbol_name: str, side: int, quantity: int = 1, order_tag: str = ""
+    ) -> dict:
         order_id = self._next_id("M")
-        self._record(order_id, "MARKET", side, quantity, tag="entry")
+        self._record(order_id, "MARKET", side, quantity, tag="market", key=order_tag)
         # Market orders fill instantly at the configured fill price.
         self.fill(order_id, self.depth[symbol_name.upper()]["fill_price"])
         return {
@@ -154,7 +171,8 @@ class FakeBroker:
     ) -> dict:
         order_id = self._next_id("T")
         self._record(
-            order_id, "LIMIT", side, quantity, limit_price=limit_price, tag=order_tag
+            order_id, "LIMIT", side, quantity, limit_price=limit_price,
+            tag=self._kind(order_tag), key=order_tag,
         )
         return {
             "request": {"type": 1, "side": side, "limitPrice": limit_price},
@@ -173,7 +191,8 @@ class FakeBroker:
         order_id = self._next_id("S")
         self._record(
             order_id, "SL-L", side, quantity,
-            stop_price=trigger_price, limit_price=limit_price, tag=order_tag,
+            stop_price=trigger_price, limit_price=limit_price, tag="stoploss",
+            key=order_tag,
         )
         return {
             "request": {
@@ -250,6 +269,9 @@ def install_broker() -> None:
     fyers_service.place_sl_limit_order = BROKER.place_sl_limit_order
     fyers_service.cancel_order = BROKER.cancel_order
     fyers_service.fetch_order_states = BROKER.fetch_order_states
+    fyers_service.fetch_order_book = BROKER.fetch_order_book
+    fyers_service.fetch_net_position = BROKER.fetch_net_position
+    fyers_service.modify_order_price = BROKER.modify_order_price
 
 
 # --------------------------------------------------------------------------
@@ -971,7 +993,7 @@ def set_index_candles(symbol: str, resolution: str, candles: list) -> None:
 
 
 def clear_indexes() -> None:
-    for row in repository.list_index_scanner_symbols():
+    for row in repository.list_index_scanner_symbols(None):
         repository.delete_index_scanner_symbol(row["id"])
     INDEX_CANDLES.clear()
     iss.clear_cache()

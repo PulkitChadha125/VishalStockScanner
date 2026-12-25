@@ -13,17 +13,29 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, time as dt_time
 
 from app import (
+    fyers_order_ws,
     fyers_service,
     index_scanner_service,
     market_tz,
+    order_manager,
     repository,
     scanner_service,
 )
+from app.database import get_connection
 
 _stop_event = threading.Event()
 _thread: threading.Thread | None = None
 _lock = threading.Lock()
-_open_position: OpenPosition | None = None
+# Only one thread at a time may act on orders: the engine loop, the Stop button and
+# the scheduler all close positions.
+_tick_lock = threading.RLock()
+# Stop / EOD was asked for but shares or orders are still live: no entries, keep
+# working the exit, then shut down.
+_closing = threading.Event()
+_closing_reason = "SESSION"
+_logout_when_flat = False
+# Open trades by trade id, oldest first (at most repository.MAX_OPEN_TRADES).
+_positions: dict[int, OpenPosition] = {}
 _last_tick_at: str | None = None
 _last_signal: str | None = None
 _last_scanner_bias: str | None = None
@@ -41,8 +53,35 @@ FALLBACK_ENTRY_QTY = 1
 SL_LIMIT_BUFFER_PCT = 0.10
 # Consecutive orderbook poll failures tolerated before falling back to local monitoring.
 LEG_POLL_MAX_ERRORS = 10
-ENTRY_FILL_POLL_ATTEMPTS = 4
-ENTRY_FILL_POLL_DELAY_SEC = 0.4
+# Polls in a row a leg may be absent from the orderbook before it counts as gone.
+LEG_MISSING_MAX = 5
+# A partly filled target / SL leaves the other leg larger than the position, which
+# could sell shares twice. Give it this long to finish, then exit the rest.
+LEG_PARTIAL_WAIT_SEC = 3.0
+# A partly filled entry: chase the rest at the live ask / bid for a moment, then
+# cancel it and protect what was bought.
+PARTIAL_FILL_WAIT_SEC = 3.0
+PARTIAL_POLL_SEC = 0.2
+PARTIAL_MAX_REPRICES = 2
+PARTIAL_REPRICE_GAP_SEC = 1.0
+PARTIAL_MAX_CHASE_PCT = 0.10
+# Market exits are confirmed from the orderbook, and retried when rejected.
+EXIT_CONFIRM_POLLS = 5
+EXIT_CONFIRM_DELAY_SEC = 0.3
+EXIT_STUCK_SEC = 10.0
+EXIT_RETRY_DELAYS_SEC = (1, 1, 2, 5, 10, 30)
+EXIT_RESTORE_SL_AFTER = 3
+LEG_CANCEL_BLOCK_TICKS = 5
+FLAT_CONFIRM_DELAY_SEC = 0.5
+RECONCILE_INTERVAL_SEC = 60.0
+POSITION_CHECK_INTERVAL_SEC = 30.0
+BALANCE_REFRESH_SEC = 15.0
+RELOGIN_INTERVAL_SEC = 60.0
+# After a fill, cancel or exit, give FYERS a moment to update the free balance
+# before another trade is sized on it.
+FUNDS_SETTLE_SEC = 3.0
+OTHER_TRADES_CHECK_SEC = 1.0
+FAST_POLL_SEC = 0.25
 # A cancel is only trusted once the orderbook confirms the leg is gone.
 LEG_CANCEL_ATTEMPTS = 3
 LEG_CANCEL_RETRY_DELAY_SEC = 0.4
@@ -128,47 +167,17 @@ def resolve_entry_quantity(
 
 ENTRY_WORKING_STATUSES = {"PENDING", "PLACED"}
 
-
-def _place_entry_order(
-    symbol_name: str, side: int, qty: int, limit_price: float | None = None
-) -> dict:
-    """Always return request + response dict for order logs."""
-    sym = fyers_service.to_fyers_symbol(symbol_name)
-    order_type = fyers_service.ORDER_TYPE_LIMIT if limit_price else fyers_service.ORDER_TYPE_MARKET
-    price = float(limit_price or 0)
-    try:
-        import FyresIntegration as fyi
-
-        payload = fyi.build_order_payload(sym, qty, order_type, side, price)
-    except Exception as exc:
-        return {
-            "request": {
-                "symbol": sym,
-                "qty": qty,
-                "type": order_type,
-                "side": side,
-                "limitPrice": price,
-            },
-            "response": {"s": "error", "message": str(exc)},
-        }
-
-    if not fyers_service.is_connected():
-        return {
-            "request": payload,
-            "response": {"s": "error", "message": "Fyers not connected"},
-        }
-
-    try:
-        if limit_price:
-            return fyers_service.place_limit_order(
-                symbol_name, side, qty, limit_price, order_tag="entry"
-            )
-        return fyers_service.place_market_order(symbol_name, side, qty)
-    except Exception as exc:
-        return {
-            "request": payload,
-            "response": {"s": "error", "message": str(exc)},
-        }
+# (trade_id, purpose) -> monotonic time before which a rejected exit is not re-sent.
+_retry_at: dict[tuple[int, str], float] = {}
+_exit_errors: dict[int, str] = {}
+_position_mismatch: dict[int, str] = {}
+_position_mismatch_hits: dict[int, int] = {}
+_funds_changed_at = float("-inf")
+_last_position_check = 0.0
+_last_reconcile = 0.0
+_last_balance_at = 0.0
+_last_relogin = 0.0
+_reported: set[str] = set()
 
 
 @dataclass
@@ -201,6 +210,18 @@ class OpenPosition:
     entry_buffer_pct: float | None = None
     entry_range_down_pct: float | None = None
     entry_range_up_pct: float | None = None
+    # Set once we decide to get out / drop the entry; survives a restart.
+    exit_pending_reason: str | None = None
+    entry_cancel_reason: str | None = None
+    leg_cancel_failures: int = 0
+    leg_missing: int = 0
+    last_partial_leg_qty: float = 0.0
+    leg_partial_since: float | None = None
+    # IST fill time; the index exit only counts candles that close after it.
+    filled_at: str | None = None
+    ordered_quantity: int = 0
+    # Entered while another trade was open.
+    opened_alongside: bool = False
 
 
 def _now_market() -> datetime:
@@ -310,10 +331,25 @@ def _print_trade_result(trade: dict):
     )
 
 
+def get_open_positions() -> list[dict]:
+    # Never wait for a tick in progress just to answer a status request.
+    if _tick_lock.acquire(blocking=False):
+        try:
+            _sync_positions_from_db()
+        finally:
+            _tick_lock.release()
+    return [asdict(p) for p in _open_positions()]
+
+
 def get_open_position() -> dict | None:
-    _sync_open_position_from_db()
+    """The oldest open trade."""
+    positions = get_open_positions()
+    return positions[0] if positions else None
+
+
+def _open_positions() -> list[OpenPosition]:
     with _lock:
-        return asdict(_open_position) if _open_position else None
+        return list(_positions.values())
 
 
 def _position_from_trade(trade: dict) -> OpenPosition:
@@ -329,6 +365,7 @@ def _position_from_trade(trade: dict) -> OpenPosition:
         if trade.get("target_pct") is not None
         else (sym["target_pct"] if sym else 0.0)
     )
+    target_id, sl_id = _tracked_leg_ids(trade, side)
     return OpenPosition(
         trade_id=trade["id"],
         symbol_name=trade["symbol_name"],
@@ -343,8 +380,8 @@ def _position_from_trade(trade: dict) -> OpenPosition:
         target_price=float(trade["target"] or 0),
         opened_at=trade["entry_time"],
         entry_status=trade["entry_status"],
-        target_order_id=trade.get("target_order_id"),
-        sl_order_id=trade.get("sl_order_id"),
+        target_order_id=target_id,
+        sl_order_id=sl_id,
         sl_trigger_price=trade.get("sl_trigger_price"),
         sl_limit_price=trade.get("sl_limit_price"),
         exit_mode=trade.get("exit_mode") or "local",
@@ -356,54 +393,83 @@ def _position_from_trade(trade: dict) -> OpenPosition:
         entry_buffer_pct=trade.get("entry_buffer_pct"),
         entry_range_down_pct=trade.get("entry_range_down_pct"),
         entry_range_up_pct=trade.get("entry_range_up_pct"),
+        exit_pending_reason=trade.get("exit_pending_reason"),
+        filled_at=trade.get("entry_filled_at"),
+        ordered_quantity=int(trade.get("ordered_quantity") or trade["quantity"]),
+        opened_alongside=bool(trade.get("opened_alongside")),
+        entry_cancel_reason=trade.get("entry_cancel_reason"),
     )
 
 
-def _restore_open_position_from_trade(trade: dict) -> None:
-    global _open_position
+def _tracked_leg_ids(trade: dict, side: int) -> tuple[str | None, str | None]:
+    """Live leg ids from the order records (adopting trades that predate them)."""
+    trade_id, qty = trade["id"], int(trade["quantity"])
+    for purpose, order_id, leg_side, kind in (
+        ("ENTRY", trade.get("entry_order_id"), side, "LIMIT"),
+        ("TARGET", trade.get("target_order_id"), -side, "LIMIT"),
+        ("SL", trade.get("sl_order_id"), -side, "SL-L"),
+    ):
+        if order_id and not order_manager.latest(trade_id, purpose):
+            order_manager.adopt(
+                trade_id, purpose, order_id, trade["symbol_name"], leg_side, qty, kind
+            )
 
-    with _lock:
-        _open_position = _position_from_trade(trade)
+    def live(purpose: str) -> str | None:
+        row = order_manager.latest(trade_id, purpose)
+        # A finished leg with fills is kept so its fill is still acted on.
+        if row and (row["status"] in order_manager.ACTIVE or row["filled_qty"] > 0):
+            return row["order_id"]
+        return None
 
-
-def _sync_open_position_from_db() -> bool:
-    """Load the open trade from DB into memory when the engine restarted."""
-    global _open_position
-
-    with _lock:
-        if _open_position is not None:
-            return True
-
-    trade = repository.get_open_trade()
-    if not trade:
-        return False
-
-    _restore_open_position_from_trade(trade)
-    _log_app(
-        f"Restored open position in {trade['symbol_name']} — "
-        "new entries blocked until SL/target",
-        {"trade_id": trade["id"]},
-    )
-    print(
-        f"[POSITION] Restored open trade in {trade['symbol_name']} "
-        f"(id={trade['id']}) — blocking other symbols",
-        flush=True,
-    )
-    return True
+    return live("TARGET"), live("SL")
 
 
-def _has_open_position() -> bool:
-    if _sync_open_position_from_db():
+def _sync_positions_from_db() -> list[OpenPosition]:
+    """Open trades, loading any the engine does not hold yet (after a restart)."""
+    for trade in repository.list_open_trades_today():
+        with _lock:
+            known = trade["id"] in _positions
+        if known:
+            continue
+        pos = _position_from_trade(trade)
+        with _lock:
+            _positions[pos.trade_id] = pos
+        _log_app(
+            f"Restored open position in {pos.symbol_name}", {"trade_id": pos.trade_id}
+        )
+        print(
+            f"[POSITION] Restored open trade in {pos.symbol_name} (id={pos.trade_id})",
+            flush=True,
+        )
+    return _open_positions()
+
+
+def _open_symbols() -> str:
+    return ", ".join(p.symbol_name for p in _open_positions())
+
+
+def _entry_slot_open() -> bool:
+    """
+    May another trade start? Always when flat. With one trade open, only when that
+    trade left money free (partly filled entry) or was itself the second one, and it
+    is fully protected at the broker. Never more than MAX_OPEN_TRADES.
+    """
+    positions = _open_positions()
+    if not positions:
         return True
-    return repository.has_open_trade()
-
-
-def _open_position_symbol() -> str | None:
-    with _lock:
-        if _open_position is not None:
-            return _open_position.symbol_name
-    trade = repository.get_open_trade()
-    return trade["symbol_name"] if trade else None
+    if len(positions) >= repository.MAX_OPEN_TRADES:
+        return False
+    if time.monotonic() - _funds_changed_at < FUNDS_SETTLE_SEC:
+        return False
+    return all(
+        p.entry_status == "FILLED"
+        and p.exit_mode == "broker"
+        and p.target_order_id
+        and p.sl_order_id
+        and not p.exit_pending_reason
+        and (p.quantity < p.ordered_quantity or p.opened_alongside)
+        for p in positions
+    )
 
 
 def get_engine_status(*, include_balance: bool = True) -> dict:
@@ -429,18 +495,66 @@ def get_engine_status(*, include_balance: bool = True) -> dict:
         bal, _ = fyers_service.fetch_balance()
     # Effective running for UI: DB flag OR live engine thread
     is_running = bool(settings.get("is_running")) or engine_alive
+    positions = get_open_positions()
     return {
         **settings,
         "is_running": is_running,
         "trades_taken_today": repository.count_trades_today(),
-        "can_take_more_trades": repository.can_take_more_trades(),
+        "can_take_more_trades": (
+            repository.can_take_more_trades() and _entry_slot_open()
+        ),
         "available_balance": bal,
-        "open_position": get_open_position(),
+        "open_position": positions[0] if positions else None,
+        "open_positions": positions,
         "last_tick_at": _last_tick_at,
         "last_signal": _last_signal,
         "engine_alive": engine_alive,
         "pending_leg_cancels": list(_pending_leg_cancels),
+        "closing": _closing.is_set(),
+        "alerts": get_alerts(engine_alive),
     }
+
+
+def get_alerts(engine_alive: bool = True) -> list[str]:
+    """Plain-language problems the user must see, worst first."""
+    alerts: list[str] = []
+    for trade in repository.list_open_trades_today():
+        if trade.get("exit_pending_reason"):
+            left = int(trade["quantity"]) - order_manager.exited_qty(trade["id"])
+            why = _exit_errors.get(trade["id"])
+            alerts.append(
+                f"EXIT NOT CONFIRMED: {left} {trade['symbol_name']} shares may still "
+                "be open. Retrying automatically"
+                + (f". FYERS says: {why}" if why else ".")
+            )
+            continue
+        if not engine_alive:
+            alerts.append(
+                f"Open trade in {trade['symbol_name']} is not being monitored. "
+                "Click Start to resume, or Stop to square it off."
+            )
+        if trade.get("entry_cancel_reason"):
+            alerts.append(
+                f"Entry order in {trade['symbol_name']} could not be confirmed as "
+                "cancelled. Retrying."
+            )
+    for row in _open_flattens():
+        alerts.append(
+            f"Extra {row['quantity']} {row['symbol_name']} shares from a double fill "
+            "are being closed."
+        )
+    for leg in list(_pending_leg_cancels):
+        alerts.append(
+            f"{leg['label']} order on {leg['symbol_name']} is not confirmed "
+            "cancelled. New entries are blocked."
+        )
+    for row in order_manager.unresolved_orders():
+        alerts.append(
+            f"No reply from FYERS for {row['purpose']} order {row['client_key']} "
+            f"({row['symbol_name']}). Checking before anything is re-sent."
+        )
+    alerts.extend(list(_position_mismatch.values()))
+    return alerts
 
 
 def is_engine_running() -> bool:
@@ -530,9 +644,11 @@ def _entry_candidate(
 def _enter_trade(
     symbol: dict, signal: str, depth: dict, index_gate: dict | None = None
 ):
-    global _open_position, _last_signal
+    global _last_signal
 
-    if has_pending_leg_cancels():
+    if _closing.is_set():
+        return
+    if _has_unsettled_orders():
         _log_app(
             f"Entry blocked — an exit leg from the previous trade is still live "
             f"at the broker (ignoring {signal} on {symbol['symbol_name']})"
@@ -540,14 +656,14 @@ def _enter_trade(
         _last_signal = "PENDING_LEG_CANCEL"
         return
 
-    if _has_open_position():
-        open_sym = _open_position_symbol()
+    alongside = bool(_sync_positions_from_db())
+    if not _entry_slot_open():
         print(
-            f"[ENTRY BLOCKED] Open trade in {open_sym} — "
+            f"[ENTRY BLOCKED] Open trade in {_open_symbols()} — "
             f"ignoring {signal} on {symbol['symbol_name']}",
             flush=True,
         )
-        _last_signal = f"BLOCKED_{open_sym}"
+        _last_signal = f"BLOCKED_{_open_symbols()}"
         return
 
     if repository.has_symbol_traded_today(symbol["symbol_name"]):
@@ -668,22 +784,21 @@ def _enter_trade(
     sell_diff = book_sell - book_buy
     volume_trigger = buy_diff if signal == "BUY" else sell_diff
 
-    if repository.has_open_trade():
-        open_trade = repository.get_open_trade()
-        sym_name = open_trade["symbol_name"] if open_trade else "?"
-        _log_app(
-            f"Entry blocked — open trade in {sym_name} must exit "
-            "(stop loss, target, or time exit) before a new entry",
-            {"blocked_signal": signal, "symbol": symbol["symbol_name"]},
-        )
-        _last_signal = f"BLOCKED_{sym_name}"
-        return
-
     balance, _bal_detail = fyers_service.fetch_balance()
     leverage = _leverage_multiplier()
     qty, sizing = resolve_entry_quantity(balance, leverage, entry_price)
     sizing["balance_detail"] = _bal_detail
 
+    if alongside and sizing.get("sizing_mode") != "exposure":
+        # The 1-share fallback is for the first trade only: never send a second one
+        # that the free balance cannot pay for.
+        if _last_signal != "NO_FREE_FUNDS":
+            _last_signal = "NO_FREE_FUNDS"
+            _log_app(
+                f"Second trade skipped — free balance {balance} cannot buy 1 share "
+                f"of {symbol['symbol_name']} @ {entry_price:.2f}"
+            )
+        return
     if sizing.get("sizing_mode") != "exposure":
         print(
             f"[ENTRY] {symbol['symbol_name']}: using fallback qty={qty} "
@@ -691,49 +806,18 @@ def _enter_trade(
             flush=True,
         )
 
-    entry_time = _now_market().strftime("%Y-%m-%d %H:%M:%S")
-    order_result = _place_entry_order(symbol["symbol_name"], side, qty, limit_price)
-    resp = order_result.get("response")
-    accepted = fyers_service.is_order_successful(resp)
-    entry_order_id = fyers_service.extract_order_id(resp) if accepted else None
-    if limit_price:
-        entry_status = "PENDING" if entry_order_id else "REJECTED"
-        order_type_label = "LIMIT"
-    else:
-        entry_status = "FILLED" if accepted else "REJECTED"
-        order_type_label = "MARKET"
-    exposure_note = (
-        f"exposure ₹{sizing['exposure']:,.0f}"
-        if sizing.get("exposure") is not None
-        else sizing.get("sizing_mode", "fallback")
-    )
-    _log_app(
-        f"ENTRY {signal} {symbol['symbol_name']} qty={qty} @ {entry_price:.2f} "
-        f"({order_type_label}, {exposure_note}, {entry_status})",
-        {
-            "request": order_result.get("request"),
-            "response": resp,
-            "depth": depth,
-            **sizing,
-        },
-    )
-    _log_order(
-        symbol["symbol_name"],
-        signal,
-        f"ENTRY_{entry_status}",
-        entry_price,
-        qty,
-        stop_loss=sl_price,
-        target=tgt_price,
-        order_type=order_type_label,
-    )
+    if _closing.is_set():
+        return
 
+    # The trade is saved first, so a crash or lost reply can never leave an order at
+    # Fyers that this app does not know about.
+    entry_time = _now_market().strftime("%Y-%m-%d %H:%M:%S")
     trade = repository.create_trade(
         symbol_name=symbol["symbol_name"],
         side=signal,
         quantity=qty,
         entry_price=entry_price,
-        entry_status=entry_status,
+        entry_status="PENDING",
         stop_loss=sl_price,
         target=tgt_price,
         entry_time=entry_time,
@@ -755,8 +839,9 @@ def _enter_trade(
             "vwap_band_high": crossover.get("vwap_band_high"),
             "vwap_band_passed": crossover.get("vwap_band_passed"),
             "entry_limit_price": limit_price,
-            "entry_order_type": order_type_label,
-            "entry_order_id": entry_order_id,
+            "entry_order_type": "LIMIT",
+            "ordered_quantity": qty,
+            "opened_alongside": alongside,
             "stop_loss_pct": sl_pct,
             "target_pct": tgt_pct,
             "initial_stop_loss": sl_price,
@@ -768,26 +853,67 @@ def _enter_trade(
             "vwap_api_request": vwap_meta.get("request") if vwap_meta else None,
             "vwap_api_response": vwap_meta.get("response") if vwap_meta else None,
             "vwap_filter_passed": _vwap_enabled(),
-            "entry_api_request": order_result.get("request"),
-            "entry_api_response": resp,
             "index_gate": (
                 index_scanner_service.gate_snapshot(index_gate) if index_gate else None
             ),
             **sizing,
         },
+        max_open=repository.MAX_OPEN_TRADES,
     )
     if not trade:
-        if entry_order_id and limit_price:
-            fyers_service.cancel_order(entry_order_id)
         _log_app(
-            f"Entry not recorded — open trade already exists "
+            f"Entry not sent — open trade already exists "
             f"(blocked {signal} on {symbol['symbol_name']})",
-            {"entry_status": entry_status, "entry_price": entry_price},
+            {"entry_price": entry_price},
         )
         _last_signal = "BLOCKED_OPEN_TRADE"
         return
 
-    if entry_status == "REJECTED":
+    order = order_manager.submit(
+        trade["id"], "ENTRY", symbol["symbol_name"], side, qty, limit_price=limit_price
+    )
+    resp = order.get("response")
+    entry_order_id = order["order_id"]
+    rejected = (
+        order["status"] not in order_manager.ACTIVE and not order["filled_qty"]
+    )
+    entry_status = "REJECTED" if rejected else "PENDING"
+    repository.merge_trade_details(
+        trade["id"],
+        {
+            "entry_order_id": entry_order_id,
+            "entry_api_request": order.get("request"),
+            "entry_api_response": resp,
+        },
+    )
+    exposure_note = (
+        f"exposure ₹{sizing['exposure']:,.0f}"
+        if sizing.get("exposure") is not None
+        else sizing.get("sizing_mode", "fallback")
+    )
+    _log_app(
+        f"ENTRY {signal} {symbol['symbol_name']} qty={qty} @ {entry_price:.2f} "
+        f"(LIMIT, {exposure_note}, {entry_status})",
+        {
+            "client_key": order["client_key"],
+            "request": order.get("request"),
+            "response": resp,
+            "depth": depth,
+            **sizing,
+        },
+    )
+    _log_order(
+        symbol["symbol_name"],
+        signal,
+        f"ENTRY_{entry_status}",
+        entry_price,
+        qty,
+        stop_loss=sl_price,
+        target=tgt_price,
+        order_type="LIMIT",
+    )
+
+    if rejected:
         print(
             f"[ENTRY] {symbol['symbol_name']} {signal} rejected by Fyers — "
             f"not holding a position",
@@ -801,10 +927,12 @@ def _enter_trade(
             pnl=0.0,
             details_update={"exit_via": "entry_rejected"},
         )
+        with _lock:
+            _positions.pop(trade["id"], None)
         return
 
     with _lock:
-        _open_position = OpenPosition(
+        _positions[trade["id"]] = OpenPosition(
             trade_id=trade["id"],
             symbol_name=symbol["symbol_name"],
             fyers_symbol=depth.get("symbol")
@@ -821,6 +949,8 @@ def _enter_trade(
             entry_status=entry_status,
             entry_order_id=entry_order_id,
             entry_limit_price=limit_price,
+            ordered_quantity=qty,
+            opened_alongside=alongside,
             vwap_value=vwap,
             vwap_band_low=crossover.get("vwap_band_low"),
             vwap_band_high=crossover.get("vwap_band_high"),
@@ -829,16 +959,12 @@ def _enter_trade(
             entry_range_up_pct=crossover.get("entry_range_up_pct"),
         )
         _last_signal = f"{signal} {symbol['symbol_name']}"
-        pos = _open_position
 
-    if entry_status == "FILLED":
-        _place_exit_legs(pos, entry_order_id)
-    else:
-        print(
-            f"[ENTRY] {symbol['symbol_name']} {signal} LIMIT parked @ {entry_price:.2f} "
-            f"waiting for fill (id={entry_order_id})",
-            flush=True,
-        )
+    print(
+        f"[ENTRY] {symbol['symbol_name']} {signal} LIMIT parked @ {entry_price:.2f} "
+        f"waiting for fill (id={entry_order_id}, key={order['client_key']})",
+        flush=True,
+    )
 
 
 def _sl_limit_price(trigger: float, exit_side: int) -> float:
@@ -849,32 +975,9 @@ def _sl_limit_price(trigger: float, exit_side: int) -> float:
     return fyers_service.round_to_tick(trigger + buffer, "up")
 
 
-def _resolve_entry_fill_price(
-    order_id: str | None, fallback: float
-) -> tuple[float, dict | None]:
-    """Read the entry order's traded price so SL/target hang off the real fill."""
-    if not order_id:
-        return fallback, None
-
-    state = None
-    for attempt in range(ENTRY_FILL_POLL_ATTEMPTS):
-        states = fyers_service.fetch_order_states([order_id])
-        state = states.get("orders", {}).get(str(order_id))
-        if state:
-            if (
-                state["status"] == fyers_service.ORDER_STATUS_FILLED
-                and state["traded_price"]
-            ):
-                return float(state["traded_price"]), state
-            if state["status"] in fyers_service.ORDER_STATUS_DEAD:
-                return fallback, state
-        if attempt < ENTRY_FILL_POLL_ATTEMPTS - 1:
-            time.sleep(ENTRY_FILL_POLL_DELAY_SEC)
-
-    return fallback, state
-
-
-def _place_exit_legs(pos: OpenPosition, entry_order_id: str | None) -> None:
+def _place_exit_legs(
+    pos: OpenPosition, entry_order_id: str | None, entry_state: dict | None = None
+) -> None:
     """
     Park both exits in the market immediately after a filled entry:
       long  -> target = SELL LIMIT above entry, SL = SELL SL-L below entry
@@ -892,7 +995,7 @@ def _place_exit_legs(pos: OpenPosition, entry_order_id: str | None) -> None:
     exit_side = -pos.side
     exit_label = "SELL" if exit_side == -1 else "BUY"
 
-    fill_price, entry_state = _resolve_entry_fill_price(entry_order_id, pos.entry_price)
+    fill_price = pos.entry_price
     sl_price, tgt_price = _calc_sl_target(
         fill_price, pos.side, pos.stop_loss_pct, pos.target_pct
     )
@@ -907,11 +1010,20 @@ def _place_exit_legs(pos: OpenPosition, entry_order_id: str | None) -> None:
     pos.sl_limit_price = sl_limit
     repository.update_trade_levels(pos.trade_id, sl_price, tgt_price, fill_price)
 
-    target_meta = fyers_service.place_limit_order(
-        pos.symbol_name, exit_side, pos.quantity, tgt_price
+    # Stop loss first: if anything interrupts us, the protective order is the one in.
+    sl_meta = order_manager.submit(
+        pos.trade_id, "SL", pos.symbol_name, exit_side, pos.quantity,
+        limit_price=sl_limit, trigger_price=sl_price,
+    )
+    sl_resp = sl_meta.get("response")
+    pos.sl_order_id = _live_order_id(sl_meta)
+
+    target_meta = order_manager.submit(
+        pos.trade_id, "TARGET", pos.symbol_name, exit_side, pos.quantity,
+        limit_price=tgt_price,
     )
     target_resp = target_meta.get("response")
-    pos.target_order_id = fyers_service.extract_order_id(target_resp)
+    pos.target_order_id = _live_order_id(target_meta)
     target_status = "PLACED" if pos.target_order_id else "REJECTED"
     _log_order(
         pos.symbol_name,
@@ -924,11 +1036,6 @@ def _place_exit_legs(pos: OpenPosition, entry_order_id: str | None) -> None:
         order_type="LIMIT",
     )
 
-    sl_meta = fyers_service.place_sl_limit_order(
-        pos.symbol_name, exit_side, pos.quantity, sl_price, sl_limit
-    )
-    sl_resp = sl_meta.get("response")
-    pos.sl_order_id = fyers_service.extract_order_id(sl_resp)
     sl_status = "PLACED" if pos.sl_order_id else "REJECTED"
     _log_order(
         pos.symbol_name,
@@ -999,6 +1106,13 @@ def _place_exit_legs(pos: OpenPosition, entry_order_id: str | None) -> None:
         )
 
 
+def _live_order_id(order: dict) -> str | None:
+    """Order id unless Fyers already finished the order without trading it."""
+    if order["status"] in order_manager.ACTIVE or order["filled_qty"] > 0:
+        return order["order_id"]
+    return None
+
+
 def _leg_is_filled(state: dict | None, quantity: int) -> bool:
     if not state:
         return False
@@ -1009,21 +1123,24 @@ def _leg_is_filled(state: dict | None, quantity: int) -> bool:
 
 def _leg_book_status(order_id: str) -> tuple[str, dict | None]:
     """gone | dead | filled | live | unknown — read straight from the orderbook."""
-    states = fyers_service.fetch_order_states([order_id])
+    states = order_manager.read_states([order_id])
     if states.get("error"):
         return "unknown", None
 
     state = states.get("orders", {}).get(str(order_id))
     if state is None:
         return "gone", None
-    if state["status"] == fyers_service.ORDER_STATUS_FILLED or state["filled_qty"] > 0:
+    if state["status"] == fyers_service.ORDER_STATUS_FILLED:
         return "filled", state
     if state["status"] in fyers_service.ORDER_STATUS_DEAD:
-        return "dead", state
+        # Partly traded before the cancel landed: finished, but those shares count.
+        return ("filled" if state["filled_qty"] > 0 else "dead"), state
     return "live", state
 
 
-def _cancel_leg(pos: OpenPosition, label: str, order_id: str | None) -> dict | None:
+def _cancel_leg(
+    pos: OpenPosition, label: str, order_id: str | None, track_orphan: bool = True
+) -> dict | None:
     """
     Cancel the surviving leg once its sibling has executed, then confirm from the
     orderbook that it is really gone. A leg left live would fire later and open an
@@ -1051,6 +1168,9 @@ def _cancel_leg(pos: OpenPosition, label: str, order_id: str | None) -> dict | N
         result["book_status"] = status
         if status in ("gone", "dead"):
             result["confirmed"] = True
+            row = order_manager.by_order_id(order_id) if status == "gone" else None
+            if row and row["status"] in order_manager.ACTIVE:
+                order_manager.mark_cancelled(row)
             break
         if status == "filled":
             result["confirmed"] = True
@@ -1082,7 +1202,7 @@ def _cancel_leg(pos: OpenPosition, label: str, order_id: str | None) -> dict | N
         flush=True,
     )
 
-    if not result["confirmed"]:
+    if not result["confirmed"] and track_orphan:
         _register_orphan_leg(pos, label, order_id, result)
 
     return result
@@ -1140,9 +1260,6 @@ def _process_pending_leg_cancels() -> None:
     """Retry leftover cancels every tick until the broker confirms them gone."""
     with _lock:
         pending = list(_pending_leg_cancels)
-    if not pending:
-        return
-
     for entry in pending:
         entry["attempts"] += 1
         order_id = entry["order_id"]
@@ -1150,6 +1267,9 @@ def _process_pending_leg_cancels() -> None:
         status, state = _leg_book_status(order_id)
 
         if status in ("gone", "dead"):
+            row = order_manager.by_order_id(order_id)
+            if row and row["status"] in order_manager.ACTIVE:
+                order_manager.mark_cancelled(row)
             _drop_pending_leg(order_id)
             _log_app(
                 f"Leftover {entry['label']} leg {order_id} on "
@@ -1157,15 +1277,18 @@ def _process_pending_leg_cancels() -> None:
                 {"attempts": entry["attempts"]},
             )
         elif status == "filled":
-            filled_qty = int(state["filled_qty"] or entry["quantity"])
-            _flatten_unwanted_position(
-                entry["symbol_name"],
-                entry["entry_side"],
-                entry["side_label"],
-                filled_qty,
-                f"leftover {entry['label']} leg {order_id} executed",
-                {"trade_id": entry["trade_id"], "leg_state": state},
-            )
+            reason = f"leftover {entry['label']} order {order_id} executed"
+            if entry["label"] == "ENTRY":
+                # The trade was already written off, so nothing it bought is wanted.
+                _queue_flatten(
+                    entry["trade_id"], entry["symbol_name"], -entry["entry_side"],
+                    int(state["filled_qty"] or entry["quantity"]), reason,
+                )
+            else:
+                _flatten_over_exit(
+                    entry["trade_id"], entry["symbol_name"], entry["entry_side"],
+                    entry["quantity"], reason,
+                )
             _drop_pending_leg(order_id)
         elif entry["attempts"] % 10 == 0:
             _log_app(
@@ -1176,76 +1299,273 @@ def _process_pending_leg_cancels() -> None:
             )
 
 
-def _cancel_live_exit_legs(
-    pos: OpenPosition,
-) -> tuple[tuple[str, dict] | None, dict]:
+# --------------------------------------------------------------------------
+# Shares that must be traded back out of
+# --------------------------------------------------------------------------
+def _open_flattens() -> list[dict]:
     """
-    Cancel both pending legs, then re-read them: a leg can execute in the same
-    instant we cancel, and that fill is the real exit.
+    Today's only. Positions are INTRADAY, so yesterday's are already squared off by
+    FYERS; trading one back today would open a new position.
     """
-    results: dict = {}
-    filled: tuple[str, dict] | None = None
-    for label, order_id in (
-        ("TARGET", pos.target_order_id),
-        ("SL", pos.sl_order_id),
-    ):
-        if not order_id:
-            continue
-        result = _cancel_leg(pos, label, order_id)
-        results[label] = result
-        if result and result.get("filled_state"):
-            filled = (label, result["filled_state"])
-
-    pos.target_order_id = None
-    pos.sl_order_id = None
-
-    if len([r for r in results.values() if r and r.get("filled_state")]) == 2:
-        _flatten_reverse_position(pos)
-
-    return filled, results
+    with get_connection() as conn:
+        return [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM pending_flattens WHERE done = 0 "
+                "AND date(created_at) = date(?) ORDER BY id",
+                (market_tz.today_key_ist(),),
+            ).fetchall()
+        ]
 
 
-def _flatten_unwanted_position(
-    symbol_name: str,
-    entry_side: int,
-    side_label: str,
-    quantity: int,
-    reason: str,
-    details: dict | None = None,
-) -> dict:
-    """An exit leg executed when it should not have — trade back out of it."""
-    meta = fyers_service.place_market_order(symbol_name, entry_side, quantity)
-    status = fyers_service.order_status_label(meta.get("response"))
-    _log_order(
-        symbol_name,
-        side_label,
-        f"RECONCILE_FLATTEN_{status}",
-        None,
-        quantity,
-        order_type="MARKET",
-    )
+def _queue_flatten(
+    trade_id: int, symbol_name: str, side: int, quantity: int, reason: str
+) -> None:
+    if quantity <= 0:
+        return
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO pending_flattens (trade_id, symbol_name, side, quantity, "
+            "reason, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (trade_id, symbol_name, side, quantity, reason,
+             _now_market().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        conn.commit()
     _log_app(
-        f"Flattened unwanted position in {symbol_name} ({reason}) — "
-        f"{quantity} qty market order {status}",
-        {**(details or {}), "response": meta.get("response")},
+        f"Unwanted position in {symbol_name} ({reason}) — closing {quantity} qty",
+        {"trade_id": trade_id},
     )
-    print(
-        f"[RECONCILE] {symbol_name}: {reason} — flattened {quantity} qty ({status})",
-        flush=True,
-    )
-    return meta
+    _process_flattens()
 
 
-def _flatten_reverse_position(pos: OpenPosition) -> dict:
-    """Both legs traded (price gapped through both) — buy/sell back the reverse."""
-    return _flatten_unwanted_position(
-        pos.symbol_name,
-        pos.side,
-        pos.side_label,
-        pos.quantity,
-        "both exit legs executed",
-        {"trade_id": pos.trade_id},
+def _flatten_over_exit(
+    trade_id: int, symbol_name: str, entry_side: int, quantity: int, reason: str
+) -> None:
+    """More shares were exited than the trade held — trade the difference back."""
+    with get_connection() as conn:
+        already = conn.execute(
+            "SELECT COALESCE(SUM(quantity), 0) FROM pending_flattens "
+            "WHERE trade_id = ? AND side = ?",
+            (trade_id, entry_side),
+        ).fetchone()[0]
+    excess = order_manager.exited_qty(trade_id) - quantity - int(already)
+    _queue_flatten(trade_id, symbol_name, entry_side, excess, reason)
+
+
+def _process_flattens() -> None:
+    for row in _open_flattens():
+        purpose = f"FLAT{row['id']}N"
+        side_label = "BUY" if row["side"] == 1 else "SELL"
+        left = row["quantity"] - order_manager.filled_qty(row["trade_id"], purpose)
+        if left > 0:
+            result = _step_market_order(
+                row["trade_id"], purpose, row["symbol_name"], row["side"], left
+            )
+            if result["state"] == "rejected":
+                _log_order(row["symbol_name"], side_label, "RECONCILE_FLATTEN_REJECTED",
+                           None, left)
+            left = row["quantity"] - order_manager.filled_qty(row["trade_id"], purpose)
+        if left > 0:
+            continue
+        with get_connection() as conn:
+            conn.execute("UPDATE pending_flattens SET done = 1 WHERE id = ?", (row["id"],))
+            conn.commit()
+        _log_order(row["symbol_name"], side_label, "RECONCILE_FLATTEN_FILLED",
+                   None, row["quantity"])
+        _log_app(
+            f"Flattened {row['quantity']} qty in {row['symbol_name']} ({row['reason']})",
+            {"trade_id": row["trade_id"]},
+        )
+
+
+def _step_market_order(
+    trade_id: int, purpose: str, symbol_name: str, side: int, quantity: int
+) -> dict:
+    """
+    Move one must-fill market order forward. Never sends a second order while an
+    earlier one could still trade.
+      settled  - finished with shares traded (maybe not all of them)
+      rejected - finished with nothing traded; a retry is scheduled
+      waiting  - still working, or waiting for the retry time
+    """
+    key = (trade_id, purpose)
+    order = order_manager.latest(trade_id, purpose)
+    sent: dict = {}
+    if not order or order["status"] not in order_manager.ACTIVE:
+        if time.monotonic() < _retry_at.get(key, 0.0):
+            return {"state": "waiting", "order": order}
+        order = sent = order_manager.submit(
+            trade_id, purpose, symbol_name, side, quantity
+        )
+
+    for poll in range(EXIT_CONFIRM_POLLS):
+        if order["status"] not in order_manager.ACTIVE:
+            break
+        order = order_manager.refresh(order)
+        if order["status"] in order_manager.ACTIVE and poll < EXIT_CONFIRM_POLLS - 1:
+            time.sleep(EXIT_CONFIRM_DELAY_SEC)
+
+    result = {
+        "order": order,
+        "request": sent.get("request"),
+        "response": sent.get("response"),
+    }
+    if order["status"] in order_manager.ACTIVE:
+        created = datetime.strptime(order["created_at"], "%Y-%m-%d %H:%M:%S")
+        age = (market_tz.now_ist().replace(tzinfo=None) - created).total_seconds()
+        if age > EXIT_STUCK_SEC and order["order_id"]:
+            # A market order should not rest; cancel so the balance can be re-sent.
+            fyers_service.cancel_order(order["order_id"])
+        return {**result, "state": "waiting"}
+
+    if order["filled_qty"] > 0:
+        _retry_at.pop(key, None)
+        return {**result, "state": "settled"}
+
+    tries = order_manager.attempts(trade_id, purpose)
+    delay = EXIT_RETRY_DELAYS_SEC[min(tries, len(EXIT_RETRY_DELAYS_SEC)) - 1]
+    _retry_at[key] = time.monotonic() + delay
+    return {**result, "state": "rejected", "attempts": tries, "retry_in": delay}
+
+
+# --------------------------------------------------------------------------
+# Orders whose outcome is not settled yet
+# --------------------------------------------------------------------------
+def _has_unsettled_orders() -> bool:
+    return bool(
+        has_pending_leg_cancels()
+        or _open_flattens()
+        or order_manager.unresolved_orders()
     )
+
+
+def _needs_attention() -> bool:
+    """Anything that must finish before it is safe to stop watching."""
+    return repository.has_open_trade() or _has_unsettled_orders()
+
+
+def _track_orphan_order(row: dict) -> None:
+    """An order is live although its trade is closed: cancel it."""
+    entry_side = row["side"] if row["purpose"] == "ENTRY" else -row["side"]
+    trade = repository.get_trade(row["trade_id"])
+    with _lock:
+        if any(o["order_id"] == row["order_id"] for o in _pending_leg_cancels):
+            return
+        _pending_leg_cancels.append(
+            {
+                "order_id": row["order_id"],
+                "label": row["purpose"],
+                "symbol_name": row["symbol_name"],
+                "trade_id": row["trade_id"],
+                "entry_side": entry_side,
+                "side_label": "BUY" if entry_side == 1 else "SELL",
+                "quantity": int(trade["quantity"]) if trade else int(row["quantity"]),
+                "attempts": 0,
+            }
+        )
+    _log_app(
+        f"{row['purpose']} order {row['order_id']} on {row['symbol_name']} is live "
+        "with no open trade — cancelling",
+        {"client_key": row["client_key"]},
+    )
+
+
+def _resolve_unknown_orders() -> None:
+    """Find out what happened to orders whose reply was lost."""
+    for row in order_manager.unresolved_orders():
+        if row["purpose"] not in ("ENTRY", "TARGET", "SL"):
+            continue  # exits and flattens are resolved by their own retry step
+        with _lock:
+            pos = _positions.get(row["trade_id"])
+        mine = pos is not None
+        if mine and row["purpose"] == "ENTRY":
+            continue  # handled by the pending-entry monitor
+        row = order_manager.refresh(row)
+        if not row["order_id"]:
+            continue
+        if mine:
+            if row["purpose"] == "TARGET":
+                pos.target_order_id = _live_order_id(row)
+            else:
+                pos.sl_order_id = _live_order_id(row)
+            if pos.target_order_id and pos.sl_order_id:
+                pos.exit_mode = "broker"
+            repository.merge_trade_details(
+                pos.trade_id,
+                {
+                    "exit_mode": pos.exit_mode,
+                    "target_order_id": pos.target_order_id,
+                    "sl_order_id": pos.sl_order_id,
+                },
+            )
+        elif row["status"] in order_manager.ACTIVE or row["filled_qty"] > 0:
+            _track_orphan_order(row)
+
+
+def _track_orphans_of_closed_trades() -> None:
+    for row in order_manager.active_orders():
+        if row["purpose"] not in ("ENTRY", "TARGET", "SL") or not row["order_id"]:
+            continue
+        trade = repository.get_trade(row["trade_id"])
+        if trade is None or trade.get("exit_time"):
+            _track_orphan_order(row)
+
+
+def _run_reconcile() -> None:
+    """Check every order sent today against Fyers and report what differed."""
+    global _last_reconcile
+    _last_reconcile = time.monotonic()
+    report = order_manager.reconcile()
+    if not report["ok"]:
+        return
+    late = [c for c in report["corrections"] if c["was_final"]]
+    if late:
+        _log_app(
+            f"Reconciliation corrected {len(late)} finished order(s) from FYERS",
+            {"corrections": late},
+        )
+    for state in report["untracked"]:
+        if state["id"] in _reported:
+            continue
+        _reported.add(state["id"])
+        _log_app(
+            f"FYERS has order {state['id']} with this app's tag "
+            f"{state['order_tag']}, but it is not in the database",
+            {"order": state},
+        )
+    _track_orphans_of_closed_trades()
+
+
+def _check_position_matches() -> None:
+    """Warn when the shares at Fyers differ from the shares each trade should hold."""
+    global _last_position_check
+    if time.monotonic() - _last_position_check < POSITION_CHECK_INTERVAL_SEC:
+        return
+    _last_position_check = time.monotonic()
+    for pos in _open_positions():
+        if pos.entry_status != "FILLED" or pos.exit_pending_reason:
+            _position_mismatch.pop(pos.trade_id, None)
+            _position_mismatch_hits.pop(pos.trade_id, None)
+            continue
+        actual = fyers_service.fetch_net_position(pos.symbol_name)
+        if not actual.get("ok") or not actual.get("found"):
+            continue
+        held = int(round(actual["net"] * pos.side))
+        expected = pos.quantity - order_manager.exited_qty(pos.trade_id)
+        if held == expected:
+            _position_mismatch.pop(pos.trade_id, None)
+            _position_mismatch_hits.pop(pos.trade_id, None)
+            continue
+        hits = _position_mismatch_hits.get(pos.trade_id, 0) + 1
+        _position_mismatch_hits[pos.trade_id] = hits
+        # One odd reading can just be a fill in flight.
+        if hits == 2:
+            message = (
+                f"Position mismatch in {pos.symbol_name}: this trade should hold "
+                f"{expected} shares, FYERS shows {held}. Check the FYERS terminal."
+            )
+            _position_mismatch[pos.trade_id] = message
+            _log_app(message, {"trade_id": pos.trade_id, "fyers": actual})
 
 
 def _close_position_from_leg(
@@ -1255,8 +1575,6 @@ def _close_position_from_leg(
     leg_cancels: dict | None = None,
 ) -> dict | None:
     """Broker already executed the exit — record it without sending a new order."""
-    global _open_position
-
     existing = repository.get_trade(pos.trade_id)
     if existing and existing.get("exit_time"):
         return existing
@@ -1271,10 +1589,6 @@ def _close_position_from_leg(
         pos.side, pos.entry_price, exit_price, pos.quantity
     )
     status = f"EXIT_{reason}_FILLED"
-
-    with _lock:
-        if _open_position and _open_position.trade_id == pos.trade_id:
-            _open_position = None
 
     _log_app(
         f"{status} {pos.side_label} {pos.symbol_name} @ {exit_price:.2f} "
@@ -1313,12 +1627,14 @@ def _close_position_from_leg(
     )
     if trade:
         _print_trade_result(trade)
+    _release_position(pos)
     return trade
 
 
-def _monitor_exit_legs(pos: OpenPosition) -> str:
+def _monitor_exit_legs(pos: OpenPosition, states: dict | None = None) -> str:
     """
-    Poll the live legs once per tick.
+    Check the live legs once per tick. states is the orderbook read shared by all
+    open trades in this tick; without it the legs are read here.
 
     Returns:
       "closed"  — a leg executed and the trade is now closed
@@ -1332,7 +1648,8 @@ def _monitor_exit_legs(pos: OpenPosition) -> str:
     # Only a full broker bracket removes the need for local price checks.
     idle = "covered" if pos.exit_mode == "broker" else "local"
 
-    states = fyers_service.fetch_order_states(ids)
+    if states is None:
+        states = order_manager.read_states(ids)
     if states.get("error"):
         pos.leg_poll_errors += 1
         if pos.leg_poll_errors >= LEG_POLL_MAX_ERRORS:
@@ -1354,10 +1671,21 @@ def _monitor_exit_legs(pos: OpenPosition) -> str:
     target_filled = _leg_is_filled(target_state, pos.quantity)
     sl_filled = _leg_is_filled(sl_state, pos.quantity)
 
+    # A just-placed order can be missing from the book for a moment; do not treat
+    # it as cancelled (and exit on top of it) until that persists.
+    if not (target_filled or sl_filled):
+        if any(i not in orders for i in ids):
+            pos.leg_missing += 1
+            if pos.leg_missing < LEG_MISSING_MAX:
+                return idle
+        else:
+            pos.leg_missing = 0
+
     if target_filled and sl_filled:
         pos.target_order_id = None
         pos.sl_order_id = None
-        _flatten_reverse_position(pos)
+        _flatten_over_exit(pos.trade_id, pos.symbol_name, pos.side, pos.quantity,
+                           "both exit legs executed")
         _close_position_from_leg(pos, "TARGET", target_state)
         return "closed"
 
@@ -1371,14 +1699,9 @@ def _monitor_exit_legs(pos: OpenPosition) -> str:
 
         cancel_result = _cancel_leg(pos, other_label, other_id)
         if cancel_result and cancel_result.get("filled_state"):
-            other_state = cancel_result["filled_state"]
-            _flatten_unwanted_position(
-                pos.symbol_name,
-                pos.side,
-                pos.side_label,
-                int(other_state["filled_qty"] or pos.quantity),
+            _flatten_over_exit(
+                pos.trade_id, pos.symbol_name, pos.side, pos.quantity,
                 f"{other_label} leg executed while being cancelled",
-                {"trade_id": pos.trade_id, "leg_state": other_state},
             )
 
         _close_position_from_leg(
@@ -1394,12 +1717,34 @@ def _monitor_exit_legs(pos: OpenPosition) -> str:
         if not order_id:
             continue
         if state is None or state["status"] in fyers_service.ORDER_STATUS_DEAD:
+            if state and state["filled_qty"] > 0:
+                # Partly sold, then cancelled: get the remaining shares out now.
+                _log_app(
+                    f"{label} leg on {pos.symbol_name} ended after "
+                    f"{state['filled_qty']:.0f}/{pos.quantity} — exiting the rest",
+                    {"trade_id": pos.trade_id, "leg_state": state},
+                )
+                _exit_trade(pos, label)
+                return "closed"
             dead.append(label)
             if label == "TARGET":
                 pos.target_order_id = None
             else:
                 pos.sl_order_id = None
         elif 0 < state["filled_qty"] < float(pos.quantity):
+            if pos.leg_partial_since is None:
+                pos.leg_partial_since = time.monotonic()
+            if time.monotonic() - pos.leg_partial_since >= LEG_PARTIAL_WAIT_SEC:
+                _log_app(
+                    f"{label} leg on {pos.symbol_name} stopped at "
+                    f"{state['filled_qty']:.0f}/{pos.quantity} — exiting the rest",
+                    {"trade_id": pos.trade_id, "leg_state": state},
+                )
+                _exit_trade(pos, label)
+                return "closed"
+            if state["filled_qty"] == pos.last_partial_leg_qty:
+                continue
+            pos.last_partial_leg_qty = state["filled_qty"]
             _log_app(
                 f"{label} leg partially filled on {pos.symbol_name} "
                 f"({state['filled_qty']:.0f}/{pos.quantity})",
@@ -1440,162 +1785,296 @@ def _resolve_exit_price(
     return None
 
 
-def _close_position_with_logs(
-    pos: OpenPosition,
-    reason: str,
-    exit_price: float | None = None,
-) -> dict | None:
+def _release_position(pos: OpenPosition) -> None:
+    global _funds_changed_at
+    with _lock:
+        _positions.pop(pos.trade_id, None)
+    _funds_changed_at = time.monotonic()
+    _position_mismatch.pop(pos.trade_id, None)
+    _position_mismatch_hits.pop(pos.trade_id, None)
+    _retry_at.pop((pos.trade_id, "EXIT"), None)
+    _exit_errors.pop(pos.trade_id, None)
+
+
+def _close_position_with_logs(pos: OpenPosition, reason: str) -> dict | None:
+    """
+    Get out of the position. Returns the closed trade, or None while shares or
+    orders are still live — the trade then stays open and every tick continues here.
+    """
     existing = repository.get_trade(pos.trade_id)
     if existing and existing.get("exit_time"):
         return existing
 
-    # Unfilled VWAP limits are cancelled, not flattened — there is no position yet.
-    if pos.entry_status in ENTRY_WORKING_STATUSES:
-        cancel_meta, filled_state = _cancel_entry_order(pos)
-        if not filled_state:
-            return _close_unfilled_entry(pos, reason, cancel_meta)
-        fill_price = float(filled_state.get("traded_price") or pos.entry_price)
-        pos.entry_status = "FILLED"
-        pos.entry_price = fill_price
-        repository.update_trade_levels(
-            pos.trade_id,
-            pos.stop_loss_price,
-            pos.target_price,
-            fill_price,
-            entry_status="FILLED",
-        )
-        repository.merge_trade_details(
-            pos.trade_id,
-            {"entry_fill_price": fill_price, "entry_fill_state": filled_state},
-        )
+    if not pos.exit_pending_reason:
+        pos.exit_pending_reason = reason
+        repository.merge_trade_details(pos.trade_id, {"exit_pending_reason": reason})
+    reason = pos.exit_pending_reason
 
-    # Pending legs must go before any market exit, or a stale leg could re-open
-    # a position after square-off.
-    leg_cancels: dict = {}
-    if pos.target_order_id or pos.sl_order_id:
-        filled_leg, leg_cancels = _cancel_live_exit_legs(pos)
-        if filled_leg:
-            label, state = filled_leg
-            _log_app(
-                f"{label} leg executed at broker while closing {pos.symbol_name} "
-                f"({reason}) — recording that fill as the exit",
-                {"trade_id": pos.trade_id, "leg_state": state},
-            )
-            return _close_position_from_leg(pos, label, state, leg_cancels)
+    if _is_pending_entry(pos):
+        order = _cancel_entry(pos, reason)
+        if order is None:
+            return None
+        qty = _entry_filled_qty(pos, order)
+        if qty is None:
+            return None
+        if qty == 0:
+            return _close_unfilled_entry(pos, reason, order)
+        _record_entry_fill(pos, order, qty)
 
+    return _advance_exit(pos)
+
+
+def _advance_exit(pos: OpenPosition) -> dict | None:
+    """One step of an exit: clear the legs, sell what is left, confirm, close."""
     exit_side = -pos.side
-    ltp = exit_price if exit_price is not None else _resolve_exit_price(
-        pos.symbol_name, pos.side, pos.entry_price
-    )
-    if ltp is None:
-        ltp = pos.entry_price
+    exit_order = order_manager.latest(pos.trade_id, "EXIT")
+    in_flight = bool(exit_order and exit_order["status"] in order_manager.ACTIVE)
+    waiting_retry = time.monotonic() < _retry_at.get((pos.trade_id, "EXIT"), 0.0)
+    legs = [
+        (label, order_id)
+        for label, order_id in (("TARGET", pos.target_order_id), ("SL", pos.sl_order_id))
+        if order_id
+    ]
 
-    exit_time = _now_market().strftime("%Y-%m-%d %H:%M:%S")
-    is_paper = pos.entry_status != "FILLED"
-    if is_paper:
-        order_result = {"request": None, "response": None}
-        resp = None
-        exit_status = "PAPER"
-    else:
-        order_result = fyers_service.place_market_order(
-            pos.symbol_name, exit_side, pos.quantity
+    if waiting_retry and not in_flight:
+        # Between retries only the restored stop loss can trade.
+        if not legs:
+            return None
+        order_manager.read_states([order_id for _, order_id in legs])
+        if order_manager.exited_qty(pos.trade_id) < pos.quantity:
+            return None
+
+    # Legs go before any market exit, or a stale leg could open a new position.
+    cancels: dict = {}
+    stuck: list[tuple[str, str]] = []
+    if not in_flight:
+        for label, order_id in legs:
+            result = _cancel_leg(pos, label, order_id, track_orphan=False)
+            cancels[label] = result
+            if result["confirmed"]:
+                if label == "TARGET":
+                    pos.target_order_id = None
+                else:
+                    pos.sl_order_id = None
+            else:
+                stuck.append((label, order_id))
+        # A leg whose reply was lost might be live too.
+        unknown = [
+            r
+            for r in order_manager.unresolved_orders()
+            if r["trade_id"] == pos.trade_id and r["purpose"] in ("TARGET", "SL")
+        ]
+        if stuck or unknown:
+            pos.leg_cancel_failures += 1
+            _exit_errors[pos.trade_id] = "exit order cancel not confirmed"
+            if pos.leg_cancel_failures < LEG_CANCEL_BLOCK_TICKS:
+                return None
+            # Do not hold a losing position hostage to a cancel that never confirms:
+            # exit now, keep chasing the leg, and flatten it if it ever trades.
+            for label, order_id in stuck:
+                _register_orphan_leg(pos, label, order_id, cancels[label])
+            pos.target_order_id = None
+            pos.sl_order_id = None
+
+    for _ in range(3):
+        left = pos.quantity - order_manager.exited_qty(pos.trade_id)
+        if left <= 0:
+            _flatten_over_exit(
+                pos.trade_id, pos.symbol_name, pos.side, pos.quantity,
+                "exit orders sold more than the position",
+            )
+            return _finish_exit(pos, cancels)
+
+        if not in_flight:
+            held = _held_at_broker(pos)
+            if held == 0:
+                return _finish_exit(pos, cancels, already_flat=True)
+            if held is not None:
+                left = min(left, held)
+
+        step = _step_market_order(
+            pos.trade_id, "EXIT", pos.symbol_name, exit_side, left
         )
-        resp = order_result.get("response")
-        exit_status = fyers_service.order_status_label(resp)
+        in_flight = False
+        if step.get("response") is not None:
+            repository.merge_trade_details(
+                pos.trade_id,
+                {
+                    "exit_api_request": step.get("request"),
+                    "exit_api_response": step.get("response"),
+                },
+            )
+        if step["state"] == "waiting":
+            return None
+        if step["state"] == "rejected":
+            _report_rejected_exit(pos, step, left)
+            return None
+    return None
 
-    pnl = repository.calc_trade_pnl(
-        pos.side, pos.entry_price, ltp, pos.quantity
+
+def _held_at_broker(pos: OpenPosition) -> int | None:
+    """
+    Shares of this trade still held per Fyers, or None when that cannot be trusted.
+    Zero is only believed if Fyers also shows our entry and says it twice, because
+    acting on a false zero would abandon a live position.
+    """
+    held = None
+    for attempt in range(2):
+        info = fyers_service.fetch_net_position(pos.symbol_name)
+        if not info.get("ok") or not info.get("found"):
+            return None
+        entered = info["buy_qty"] if pos.side == 1 else info["sell_qty"]
+        if entered < pos.quantity:
+            return None
+        held = max(int(round(info["net"] * pos.side)), 0)
+        if held > 0:
+            return held
+        if attempt == 0:
+            time.sleep(FLAT_CONFIRM_DELAY_SEC)
+    return held
+
+
+def _report_rejected_exit(pos: OpenPosition, step: dict, left: int) -> None:
+    order = step["order"]
+    why = order.get("message") or "no reason given"
+    _exit_errors[pos.trade_id] = str(why)
+    _log_order(
+        pos.symbol_name,
+        "SELL" if pos.side == 1 else "BUY",
+        f"EXIT_{pos.exit_pending_reason}_REJECTED",
+        None,
+        left,
+        stop_loss=pos.stop_loss_price,
+        target=pos.target_price,
     )
-    status = f"EXIT_{reason}_{exit_status}"
     _log_app(
-        f"{status} {pos.side_label} {pos.symbol_name} @ {ltp:.2f} pnl={pnl:.2f}",
-        {
-            "request": order_result.get("request"),
-            "response": resp,
-            "position": asdict(pos),
-            "pnl": pnl,
-        },
+        f"EXIT REJECTED on {pos.symbol_name}: {left} shares still open "
+        f"(attempt {step['attempts']}, retry in {step['retry_in']}s) — {why}",
+        {"trade_id": pos.trade_id, "client_key": order["client_key"]},
+    )
+    print(
+        f"[EXIT] {pos.symbol_name} exit REJECTED ({why}) — trade stays open, "
+        f"retry in {step['retry_in']}s",
+        flush=True,
+    )
+    if step["attempts"] >= EXIT_RESTORE_SL_AFTER and not pos.sl_order_id:
+        _restore_stop_loss(pos, left)
+
+
+def _restore_stop_loss(pos: OpenPosition, quantity: int) -> None:
+    """Exits keep failing: put a stop loss back so the shares are not naked."""
+    exit_side = -pos.side
+    trigger = fyers_service.round_to_tick(pos.stop_loss_price)
+    order = order_manager.submit(
+        pos.trade_id, "SL", pos.symbol_name, exit_side, quantity,
+        limit_price=_sl_limit_price(trigger, exit_side), trigger_price=trigger,
+    )
+    pos.sl_order_id = _live_order_id(order)
+    _log_app(
+        f"Stop loss {'restored' if pos.sl_order_id else 'could not be restored'} for "
+        f"{quantity} {pos.symbol_name} while the exit is retried",
+        {"trade_id": pos.trade_id, "response": order.get("response")},
+    )
+
+
+def _finish_exit(
+    pos: OpenPosition, leg_cancels: dict, already_flat: bool = False
+) -> dict | None:
+    """All shares are confirmed out: record the real average price and close."""
+    fills = order_manager.exit_fills(pos.trade_id)
+    pos.target_order_id = None
+    pos.sl_order_id = None
+
+    # One leg did the whole exit: record it as that leg.
+    if fills and fills[0]["purpose"] != "EXIT" and fills[0]["filled_qty"] >= pos.quantity:
+        label = fills[0]["purpose"]
+        return _close_position_from_leg(
+            pos, label,
+            {"id": fills[0]["order_id"], "traded_price": fills[0]["avg_price"],
+             "filled_qty": fills[0]["filled_qty"]},
+            leg_cancels,
+        )
+
+    reason = pos.exit_pending_reason or "SESSION"
+    estimate = _resolve_exit_price(pos.symbol_name, pos.side, pos.entry_price)
+    estimate = float(estimate or pos.entry_price)
+    left, value, estimated = pos.quantity, 0.0, False
+    for fill in fills:
+        qty = min(int(fill["filled_qty"]), left)
+        estimated = estimated or not fill["avg_price"]
+        value += qty * float(fill["avg_price"] or estimate)
+        left -= qty
+    if left > 0:
+        estimated = True
+        value += left * estimate
+    exit_price = round(value / pos.quantity, 4)
+
+    exit_status = "RECONCILED" if already_flat else "FILLED"
+    pnl = repository.calc_trade_pnl(pos.side, pos.entry_price, exit_price, pos.quantity)
+    status = f"EXIT_{reason}_{exit_status}"
+    note = (
+        " — FYERS shows no shares left; price is an estimate"
+        if already_flat
+        else " (price estimated)" if estimated else ""
+    )
+    _log_app(
+        f"{status} {pos.side_label} {pos.symbol_name} @ {exit_price:.2f} "
+        f"pnl={pnl:.2f}{note}",
+        {"position": asdict(pos), "fills": fills, "pnl": pnl},
     )
     _log_order(
         pos.symbol_name,
         "SELL" if pos.side == 1 else "BUY",
         status,
-        ltp,
+        exit_price,
         pos.quantity,
         stop_loss=pos.stop_loss_price,
         target=pos.target_price,
     )
-
     trade = repository.close_trade(
         trade_id=pos.trade_id,
-        exit_price=ltp,
+        exit_price=exit_price,
         exit_reason=reason,
         exit_status=exit_status,
         pnl=pnl,
-        exit_time=exit_time,
+        exit_time=_now_market().strftime("%Y-%m-%d %H:%M:%S"),
         details_update={
-            "exit_api_request": order_result.get("request"),
-            "exit_api_response": resp,
             "exit_leg_cancels": leg_cancels or None,
             "exit_via": "market_order",
+            "exit_price_estimated": estimated,
+            # Entries stay locked until an entry index closes a candle after this.
+            "index_exit_at": (
+                index_scanner_service.now_text() if reason == "INDEX_EXIT" else None
+            ),
         },
     )
     if trade:
         _print_trade_result(trade)
+    _release_position(pos)
     return trade
 
 
-def _exit_trade(reason: str, exit_price: float | None = None):
-    global _open_position
-
-    with _lock:
-        pos = _open_position
-        if not pos:
-            return
-        _open_position = None
-
-    _close_position_with_logs(pos, reason, exit_price)
-
-
-def close_trade_record(
-    trade: dict, reason: str, exit_price: float | None = None
-) -> dict | None:
-    """Close an open DB trade with full order log + PnL (engine thread not required)."""
-    if trade.get("exit_time"):
-        return None
-    result = _close_position_with_logs(
-        _position_from_trade(trade), reason, exit_price
-    )
-    if result:
-        global _open_position
-        with _lock:
-            if _open_position and _open_position.trade_id == result["id"]:
-                _open_position = None
-    return result
+def _exit_trade(pos: OpenPosition, reason: str) -> bool:
+    """One exit step; True once the trade is closed."""
+    with _tick_lock:
+        if _close_position_with_logs(pos, reason):
+            _release_position(pos)
+            return True
+    return False
 
 
 def square_off_all_open_trades(exit_reason: str = "EOD") -> list[int]:
-    """Close every open trade today — SL/target/EOD/stop all use the same logging path."""
-    _sync_open_position_from_db()
-    closed_ids: list[int] = []
-    for _ in range(16):
-        with _lock:
-            has_mem = _open_position is not None
-        if has_mem:
-            with _lock:
-                trade_id = _open_position.trade_id if _open_position else None
-            _exit_trade(exit_reason)
-            if trade_id is not None:
-                closed_ids.append(trade_id)
-            continue
-
-        trade = repository.get_open_trade()
-        if not trade:
-            break
-        result = close_trade_record(trade, exit_reason)
-        if result:
-            closed_ids.append(result["id"])
-    return closed_ids
+    """
+    Close every open trade today. Returns only the trades that really closed: a
+    rejected or unconfirmed exit stays open and is retried by the engine.
+    """
+    with _tick_lock:
+        # One stuck exit must not keep the other trade open.
+        return [
+            pos.trade_id
+            for pos in _sync_positions_from_db()
+            if _exit_trade(pos, exit_reason)
+        ]
 
 
 def _is_pending_entry(pos: OpenPosition) -> bool:
@@ -1642,22 +2121,65 @@ def _pending_entry_still_in_band(pos: OpenPosition, ltp: float | None) -> bool:
     return ok
 
 
-def _cancel_entry_order(pos: OpenPosition) -> tuple[dict | None, dict | None]:
-    """Cancel the resting entry. Returns (cancel meta, filled state if it raced)."""
-    if not pos.entry_order_id:
-        return None, None
-    meta = fyers_service.cancel_order(pos.entry_order_id)
-    states = fyers_service.fetch_order_states([pos.entry_order_id])
-    state = states.get("orders", {}).get(str(pos.entry_order_id))
-    if state and state.get("status") == fyers_service.ORDER_STATUS_FILLED:
-        return meta, state
-    return meta, None
+def _cancel_entry(pos: OpenPosition, reason: str) -> dict | None:
+    """
+    Cancel the resting entry and return its finished order record, or None while
+    Fyers has not confirmed it is finished (the reason is kept and retried).
+    """
+    order = order_manager.latest(pos.trade_id, "ENTRY")
+    if order is None:
+        # Trade saved but the app died before the order was even recorded.
+        return {"status": order_manager.NOT_SENT, "filled_qty": 0, "order_id": None}
+    if not pos.entry_cancel_reason:
+        pos.entry_cancel_reason = reason
+        repository.merge_trade_details(pos.trade_id, {"entry_cancel_reason": reason})
+    order = order_manager.cancel_and_confirm(
+        order, LEG_CANCEL_ATTEMPTS, LEG_CANCEL_RETRY_DELAY_SEC
+    )
+    if order["status"] in order_manager.ACTIVE:
+        note = f"entry-cancel-{pos.trade_id}"
+        if note not in _reported:
+            _reported.add(note)
+            _log_app(
+                f"Entry order on {pos.symbol_name} not confirmed cancelled — "
+                "still tracking it, retrying every tick",
+                {"trade_id": pos.trade_id, "client_key": order["client_key"]},
+            )
+        return None
+    return order
 
 
-def _activate_filled_entry(
-    pos: OpenPosition, fill_price: float, state: dict | None = None
-) -> None:
-    """Limit got filled — realign levels and park the exit legs."""
+def _entry_filled_qty(pos: OpenPosition, order: dict) -> int | None:
+    """Shares the finished entry really got. None = cannot tell yet."""
+    filled = int(order["filled_qty"] or 0)
+    if filled or order["status"] != order_manager.NOT_SENT or not order.get("client_key"):
+        return filled
+    if order.get("message") == "Fyers not connected":
+        return 0
+    # Fyers never listed the order. Make sure no shares arrived before writing it off.
+    info = fyers_service.fetch_net_position(pos.symbol_name)
+    if not info.get("ok"):
+        return None
+    if not info.get("found"):
+        return 0
+    return min(max(int(round(info["net"] * pos.side)), 0), pos.quantity)
+
+
+def _record_entry_fill(pos: OpenPosition, order: dict, quantity: int) -> None:
+    """Make the trade match what was really bought: quantity, price, SL and target."""
+    global _funds_changed_at
+    _funds_changed_at = time.monotonic()
+    for _ in range(3):
+        # The average price can trail the fill by a moment.
+        if order.get("avg_price") or not order.get("order_id"):
+            break
+        time.sleep(PARTIAL_POLL_SEC)
+        states = order_manager.read_states([order["order_id"]])
+        if not states.get("error"):
+            order = order_manager.get(order["client_key"]) or order
+
+    ordered = pos.quantity
+    fill_price = float(order.get("avg_price") or pos.entry_price)
     sl_price, tgt_price = _calc_sl_target(
         fill_price, pos.side, pos.stop_loss_pct, pos.target_pct
     )
@@ -1666,34 +2188,133 @@ def _activate_filled_entry(
     with _lock:
         pos.entry_status = "FILLED"
         pos.entry_price = fill_price
+        pos.quantity = quantity
         pos.stop_loss_price = sl_price
         pos.target_price = tgt_price
+        pos.entry_order_id = order.get("order_id") or pos.entry_order_id
+        pos.entry_cancel_reason = None
+        pos.filled_at = index_scanner_service.now_text()
     repository.update_trade_levels(
-        pos.trade_id, sl_price, tgt_price, fill_price, entry_status="FILLED"
+        pos.trade_id, sl_price, tgt_price, fill_price,
+        entry_status="FILLED", quantity=quantity,
     )
     repository.merge_trade_details(
         pos.trade_id,
-        {"entry_fill_price": fill_price, "entry_fill_state": state},
+        {
+            "entry_fill_price": fill_price,
+            "entry_order_id": pos.entry_order_id,
+            "entry_cancel_reason": None,
+            "entry_filled_at": pos.filled_at,
+            "ordered_quantity": ordered,
+            "order_quantity": quantity,
+            "order_value": round(quantity * fill_price, 2),
+        },
     )
+    partial = quantity < ordered
     _log_order(
         pos.symbol_name,
         pos.side_label,
-        "ENTRY_FILLED",
+        "ENTRY_PARTIAL" if partial else "ENTRY_FILLED",
         fill_price,
-        pos.quantity,
+        quantity,
         stop_loss=sl_price,
         target=tgt_price,
         order_type="LIMIT",
     )
     _log_app(
-        f"ENTRY FILLED {pos.side_label} {pos.symbol_name} @ {fill_price:.2f}",
-        {"trade_id": pos.trade_id, "entry_order_id": pos.entry_order_id, "state": state},
+        f"ENTRY {'PARTLY FILLED' if partial else 'FILLED'} {pos.side_label} "
+        f"{pos.symbol_name} {quantity}/{ordered} @ {fill_price:.2f}",
+        {"trade_id": pos.trade_id, "entry_order_id": pos.entry_order_id, "order": order},
     )
     print(
-        f"[ENTRY] {pos.symbol_name} LIMIT filled @ {fill_price:.2f} — placing exit legs",
+        f"[ENTRY] {pos.symbol_name} filled {quantity}/{ordered} @ {fill_price:.2f}",
         flush=True,
     )
-    _place_exit_legs(pos, pos.entry_order_id)
+
+
+def _finish_entry(pos: OpenPosition, order: dict, reason: str) -> None:
+    """The entry order is over: protect whatever it bought, or drop the trade."""
+    qty = _entry_filled_qty(pos, order)
+    if qty is None:
+        return
+    if qty > 0:
+        _record_entry_fill(pos, order, qty)
+        _place_exit_legs(pos, pos.entry_order_id, order)
+        return
+    if order["status"] == order_manager.REJECTED:
+        reason = "REJECTED"
+    _close_unfilled_entry(pos, reason, order)
+    _release_position(pos)
+
+
+def _reprice_remaining(pos: OpenPosition, order: dict) -> bool:
+    """Move the unfilled part to the live ask (BUY) / bid (SELL), within the cap."""
+    depth = fyers_service.get_market_depth(pos.symbol_name) or {}
+    live = depth.get("ask_price" if pos.side == 1 else "bid_price")
+    original = pos.entry_limit_price or pos.entry_price
+    current = float(order.get("limit_price") or original)
+    if depth.get("error") or not live or float(live) <= 0:
+        return False
+    slack = max(original * PARTIAL_MAX_CHASE_PCT / 100, fyers_service.TICK_SIZE)
+    if pos.side == 1:
+        cap = fyers_service.round_to_tick(original + slack + 1e-9, "down")
+        price = min(fyers_service.round_to_tick(live), cap)
+        better = price > current
+    else:
+        cap = fyers_service.round_to_tick(original - slack - 1e-9, "up")
+        price = max(fyers_service.round_to_tick(live), cap)
+        better = price < current
+    if not better:
+        return False
+    meta = fyers_service.modify_order_price(order["order_id"], price)
+    ok = fyers_service.is_order_successful(meta.get("response"))
+    left = int(order["quantity"] - order["filled_qty"])
+    _log_order(
+        pos.symbol_name, pos.side_label,
+        "ENTRY_REPRICED" if ok else "ENTRY_REPRICE_REJECTED",
+        price, left, order_type="LIMIT",
+    )
+    _log_app(
+        f"Entry on {pos.symbol_name}: {left} shares pending, price "
+        f"{current:.2f} -> {price:.2f} ({'ok' if ok else 'rejected'})",
+        {"trade_id": pos.trade_id, **meta},
+    )
+    return True
+
+
+def _complete_partial_entry(pos: OpenPosition, order: dict) -> None:
+    """
+    Some shares are in and the rest is pending. If Fyers cancels the rest, leave it.
+    If it is still pending, move it to the live price. After a few seconds cancel it,
+    because the shares already bought have no stop loss until the entry is finished.
+    """
+    deadline = time.monotonic() + PARTIAL_FILL_WAIT_SEC
+    reprices = 0
+    last_reprice = -PARTIAL_REPRICE_GAP_SEC + time.monotonic()
+    others_checked = time.monotonic()
+    while order["status"] in order_manager.ACTIVE:
+        now = time.monotonic()
+        if now >= deadline or _closing.is_set() or _stop_event.is_set():
+            finished = _cancel_entry(pos, "UNFILLED")
+            if finished is None:
+                return
+            order = finished
+            break
+        if (
+            reprices < PARTIAL_MAX_REPRICES
+            and now - last_reprice >= PARTIAL_REPRICE_GAP_SEC
+            and _reprice_remaining(pos, order)
+        ):
+            reprices += 1
+            last_reprice = now
+        if now - others_checked >= OTHER_TRADES_CHECK_SEC:
+            others_checked = now
+            for other in _open_positions():
+                if other is not pos and other.entry_status == "FILLED":
+                    _monitor_safely(other)
+        time.sleep(PARTIAL_POLL_SEC)
+        order = order_manager.refresh(order)
+    _finish_entry(pos, order, "UNFILLED")
 
 
 def _close_unfilled_entry(
@@ -1735,44 +2356,64 @@ def _close_unfilled_entry(
     )
 
 
-def _exit_unfilled_entry(pos: OpenPosition, reason: str) -> None:
-    global _open_position
-
-    cancel_meta, filled_state = _cancel_entry_order(pos)
-    if filled_state:
-        fill_price = float(filled_state.get("traded_price") or pos.entry_price)
-        _activate_filled_entry(pos, fill_price, filled_state)
+def _monitor_pending_entry(pos: OpenPosition) -> None:
+    order = order_manager.latest(pos.trade_id, "ENTRY")
+    if order:
+        order = order_manager.refresh(order)
+        if order["order_id"] and not pos.entry_order_id:
+            pos.entry_order_id = order["order_id"]
+            repository.merge_trade_details(
+                pos.trade_id, {"entry_order_id": pos.entry_order_id}
+            )
+    if order and order["status"] not in order_manager.ACTIVE:
+        _finish_entry(pos, order, pos.entry_cancel_reason or "UNFILLED")
+        return
+    if order and order["filled_qty"] > 0 and not pos.entry_cancel_reason:
+        _complete_partial_entry(pos, order)
         return
 
-    with _lock:
-        if _open_position and _open_position.trade_id == pos.trade_id:
-            _open_position = None
-    _close_unfilled_entry(pos, reason, cancel_meta)
-
-
-def _monitor_pending_entry(pos: OpenPosition) -> None:
-    if pos.entry_order_id:
-        states = fyers_service.fetch_order_states([pos.entry_order_id])
-        state = states.get("orders", {}).get(str(pos.entry_order_id))
-        if state:
-            status = state.get("status")
-            if status == fyers_service.ORDER_STATUS_FILLED:
-                fill_price = float(state.get("traded_price") or pos.entry_price)
-                _activate_filled_entry(pos, fill_price, state)
-                return
-            if status in fyers_service.ORDER_STATUS_DEAD:
-                _exit_unfilled_entry(pos, "UNFILLED")
-                return
-
     ltp = fyers_service.get_ltp(pos.symbol_name)
-    if not _pending_entry_still_in_band(pos, ltp):
-        _exit_unfilled_entry(pos, "UNFILLED")
+    if (
+        order is None
+        or pos.entry_cancel_reason
+        or not _pending_entry_still_in_band(pos, ltp)
+    ):
+        finished = _cancel_entry(pos, pos.entry_cancel_reason or "UNFILLED")
+        if finished:
+            _finish_entry(pos, finished, pos.entry_cancel_reason or "UNFILLED")
 
 
-def _monitor_open_position():
-    with _lock:
-        pos = _open_position
-    if not pos:
+def _monitor_safely(pos: OpenPosition, states: dict | None = None) -> None:
+    """A failure in one trade must not stop the other from being watched."""
+    try:
+        _monitor_position(pos, states)
+    except Exception as e:
+        _log_app(
+            f"Error while monitoring {pos.symbol_name}: {e}", {"trade_id": pos.trade_id}
+        )
+
+
+def _monitor_all_positions() -> None:
+    positions = _sync_positions_from_db()
+    states = None
+    if len(positions) > 1:
+        # One orderbook read for all trades keeps us inside the FYERS request limits.
+        ids = [
+            i for p in positions for i in (p.target_order_id, p.sl_order_id) if i
+        ]
+        states = order_manager.read_states(ids) if ids else None
+    for pos in positions:
+        _monitor_safely(pos, states)
+
+
+def _monitor_position(pos: OpenPosition, states: dict | None = None) -> None:
+    saved = repository.get_trade(pos.trade_id)
+    if saved and saved.get("exit_time"):
+        _release_position(pos)
+        return
+
+    if pos.exit_pending_reason:
+        _exit_trade(pos, pos.exit_pending_reason)
         return
 
     if _is_pending_entry(pos):
@@ -1782,23 +2423,46 @@ def _monitor_open_position():
     # Exits sitting at the broker: a fill on one leg cancels the other.
     # Anything less than a full bracket still needs the local price check below.
     if pos.target_order_id or pos.sl_order_id:
-        if _monitor_exit_legs(pos) in ("closed", "covered"):
+        legs = _monitor_exit_legs(pos, states)
+        if legs == "closed":
             return
+        reason = None if legs == "covered" else _local_exit_reason(pos)
+    else:
+        reason = _local_exit_reason(pos)
+    if reason:
+        _exit_trade(pos, reason)
+        return
+    _check_index_exit(pos)
 
+
+def _local_exit_reason(pos: OpenPosition) -> str | None:
+    """SL / target judged on the live price, for exits not parked at the broker."""
     ltp = _resolve_exit_price(pos.symbol_name, pos.side, pos.entry_price)
     if ltp is None:
-        return
+        return None
+    if (ltp - pos.stop_loss_price) * pos.side <= 0:
+        return "SL"
+    if (ltp - pos.target_price) * pos.side >= 0:
+        return "TARGET"
+    return None
 
-    if pos.side == 1:
-        if ltp <= pos.stop_loss_price:
-            _exit_trade("SL", exit_price=ltp)
-        elif ltp >= pos.target_price:
-            _exit_trade("TARGET", exit_price=ltp)
-    else:
-        if ltp >= pos.stop_loss_price:
-            _exit_trade("SL", exit_price=ltp)
-        elif ltp <= pos.target_price:
-            _exit_trade("TARGET", exit_price=ltp)
+
+def _check_index_exit(pos: OpenPosition) -> None:
+    """Close the trade when every exit index has turned against it."""
+    hit, info = index_scanner_service.evaluate_index_exit(
+        pos.side_label, pos.filled_at or pos.opened_at
+    )
+    if not hit:
+        return
+    snapshot = index_scanner_service.gate_snapshot(info)
+    repository.merge_trade_details(pos.trade_id, {"index_exit_gate": snapshot})
+    message = (
+        f"INDEX EXIT: closing {pos.side_label} {pos.symbol_name} - "
+        f"{_describe_candles(info['symbols'])}"
+    )
+    print(f"[{message}]", flush=True)
+    _log_app(message, {"trade_id": pos.trade_id, "index_exit_gate": snapshot})
+    _exit_trade(pos, "INDEX_EXIT")
 
 
 def _log_scanner_state(tick_ts: str, allowed: str | None, info: dict) -> None:
@@ -1835,6 +2499,17 @@ def _log_scanner_state(tick_ts: str, allowed: str | None, info: dict) -> None:
 def _scan_for_entry():
     global _last_signal
 
+    if not _entry_slot_open():
+        blocked_key = f"WAITING_{_open_symbols()}"
+        if _last_signal != blocked_key:
+            _last_signal = blocked_key
+            print(
+                f"[ENTRY BLOCKED] Open trade in {_open_symbols()} — "
+                "no new entries for now",
+                flush=True,
+            )
+        return
+
     if not repository.can_take_more_trades():
         if _last_signal != "MAX_TRADES_REACHED":
             _last_signal = "MAX_TRADES_REACHED"
@@ -1846,24 +2521,12 @@ def _scan_for_entry():
             )
         return
 
-    if has_pending_leg_cancels():
+    if _has_unsettled_orders():
         if _last_signal != "PENDING_LEG_CANCEL":
             _last_signal = "PENDING_LEG_CANCEL"
             print(
-                "[ENTRY BLOCKED] An exit leg is still live at the broker — "
-                "no new entries until it is cancelled",
-                flush=True,
-            )
-        return
-
-    if _has_open_position():
-        open_sym = _open_position_symbol()
-        blocked_key = f"WAITING_{open_sym}"
-        if _last_signal != blocked_key:
-            _last_signal = blocked_key
-            print(
-                f"[ENTRY BLOCKED] Open trade in {open_sym} — "
-                "no new entries until SL or target",
+                "[ENTRY BLOCKED] An earlier order is not settled at the broker — "
+                "no new entries until it is",
                 flush=True,
             )
         return
@@ -1984,9 +2647,6 @@ def _scan_for_entry():
     if not candidates:
         return
 
-    if _has_open_position():
-        return
-
     # Pick strongest volume imbalance among symbols that pass depth (+ optional VWAP).
     best = max(candidates, key=lambda c: c["margin"])
     sym = best["sym"]
@@ -2041,8 +2701,10 @@ def _report_index_block(signal: str, symbol_name: str, info: dict) -> None:
     global _last_signal, _last_index_block_key
 
     rows = info.get("symbols") or []
+    blocked_by = info.get("blocked_by")
     key = (
         signal,
+        blocked_by,
         tuple(
             (r.get("symbol_name"), r.get("time_frame"), r.get("status"), r.get("candle_start"))
             for r in rows
@@ -2052,17 +2714,11 @@ def _report_index_block(signal: str, symbol_name: str, info: dict) -> None:
     if key == _last_index_block_key:
         return
     _last_index_block_key = key
-    parts = []
-    for r in rows:
-        window = r.get("time_frame") or ""
-        if r.get("candle_start") and r.get("candle_end"):
-            window += f", {r['candle_start']}-{r['candle_end']}"
-        parts.append(f"{r.get('display_name')} ({window}) {str(r.get('status')).upper()}")
-    colours = ", ".join(parts)
     need = "GREEN" if signal == "BUY" else "RED"
-    message = (
-        f"INDEX BLOCK: {signal} on {symbol_name} not sent - need all {need}; {colours}"
-    )
+    why = blocked_by or f"need all {need}"
+    message = f"INDEX BLOCK: {signal} on {symbol_name} not sent - {why}"
+    if rows:
+        message += f"; {_describe_candles(rows)}"
     print(f"[{message}]", flush=True)
     _log_app(
         message,
@@ -2074,13 +2730,37 @@ def _report_index_block(signal: str, symbol_name: str, info: dict) -> None:
     )
 
 
+def _describe_candles(rows: list[dict]) -> str:
+    parts = []
+    for r in rows:
+        window = r.get("time_frame") or ""
+        if r.get("candle_start") and r.get("candle_end"):
+            window += f", {r['candle_start']}-{r['candle_end']}"
+        parts.append(f"{r.get('display_name')} ({window}) {str(r.get('status')).upper()}")
+    return ", ".join(parts)
+
+
 def _clear_index_block() -> None:
     global _last_index_block_key
     _last_index_block_key = None
 
 
+def _try_relogin() -> None:
+    """Shares or orders are live but the API session is gone: get it back."""
+    global _last_relogin
+    if time.monotonic() - _last_relogin < RELOGIN_INTERVAL_SEC:
+        return
+    _last_relogin = time.monotonic()
+    ok, err, _ = fyers_service.login_from_csv()
+    repository.set_api_connected(ok)
+    _log_app(
+        "Re-login to manage the open position "
+        + ("succeeded" if ok else f"failed: {err}")
+    )
+
+
 def _tick():
-    global _last_tick_at
+    global _last_tick_at, _last_balance_at
 
     settings = repository.get_strategy_settings()
     if not settings.get("is_running"):
@@ -2089,42 +2769,84 @@ def _tick():
     _last_tick_at = _now_market().strftime("%Y-%m-%d %H:%M:%S")
 
     if not fyers_service.is_connected():
-        _log_app("Engine tick skipped — Fyers not connected")
+        if "not-connected" not in _reported:
+            _reported.add("not-connected")
+            _log_app("Engine paused — Fyers not connected")
+        if _needs_attention():
+            _try_relogin()
+        return
+    _reported.discard("not-connected")
+
+    _process_pending_leg_cancels()
+    _resolve_unknown_orders()
+    _process_flattens()
+
+    if _closing.is_set():
+        square_off_all_open_trades(_closing_reason)
+        if not _needs_attention():
+            _finish_stop()
         return
 
     if not _in_trading_window(settings["start_time"], settings["stop_time"]):
         if (
             _at_or_past_stop_time(settings["stop_time"])
-            and _has_open_position()
+            and repository.has_open_trade()
         ):
             _square_off_all_open_positions("EOD")
         return
 
-    fyers_service.fetch_balance()
-    _process_pending_leg_cancels()
-
-    if _has_open_position():
-        _monitor_open_position()
-    else:
+    # Judged before monitoring too: a trade that closes in this tick frees its slot
+    # from the next tick on.
+    had_trades = bool(_sync_positions_from_db())
+    slot_open = _entry_slot_open()
+    if had_trades:
+        _monitor_all_positions()
+        _check_position_matches()
+    if slot_open and _entry_slot_open():
+        if time.monotonic() - _last_balance_at >= BALANCE_REFRESH_SEC:
+            _last_balance_at = time.monotonic()
+            fyers_service.fetch_balance()
         _scan_for_entry()
 
+    if time.monotonic() - _last_reconcile >= RECONCILE_INTERVAL_SEC:
+        _run_reconcile()
 
-def _run_loop():
+
+def _wait_for_next_tick(stop_event: threading.Event) -> None:
+    """1s between ticks; sooner on an order update or while an entry is filling."""
+    positions = _open_positions()
+    if not positions:
+        stop_event.wait(1.0)
+        return
+    delay = 1.0
+    for pos in positions:
+        if not _is_pending_entry(pos):
+            continue
+        opened = datetime.strptime(pos.opened_at, "%Y-%m-%d %H:%M:%S")
+        age = (_now_market().replace(tzinfo=None) - opened).total_seconds()
+        if age < PARTIAL_FILL_WAIT_SEC:
+            delay = FAST_POLL_SEC
+    if not stop_event.wait(0.15):
+        fyers_order_ws.activity.wait(delay - 0.15)
+
+
+def _run_loop(stop_event: threading.Event):
     global _thread
     _log_app("Strategy engine thread started")
-    tick_count = 0
-    while not _stop_event.is_set():
+    while not stop_event.is_set():
+        fyers_order_ws.activity.clear()
         try:
-            _tick()
+            with _tick_lock:
+                if not stop_event.is_set():
+                    _tick()
         except Exception as e:
             _log_app(f"Engine tick error: {e}")
-        tick_count += 1
-        if tick_count % 30 == 0:
-            fyers_service.fetch_balance()
-        _stop_event.wait(1.0)
+        if not stop_event.is_set():
+            _wait_for_next_tick(stop_event)
     _log_app("Strategy engine thread stopped")
     with _lock:
-        _thread = None
+        if _thread is threading.current_thread():
+            _thread = None
 
 
 def _square_off_all_open_positions(reason: str) -> None:
@@ -2132,9 +2854,16 @@ def _square_off_all_open_positions(reason: str) -> None:
     square_off_all_open_trades(reason)
 
 
-def start() -> tuple[bool, str]:
-    global _thread
+def _start_thread() -> None:
+    global _thread, _stop_event
+    _stop_event = threading.Event()
+    _thread = threading.Thread(
+        target=_run_loop, args=(_stop_event,), name="strategy-engine", daemon=True
+    )
+    _thread.start()
 
+
+def start() -> tuple[bool, str]:
     if not fyers_service.is_connected():
         return False, "Login to Fyers API first."
 
@@ -2144,48 +2873,122 @@ def start() -> tuple[bool, str]:
 
     fyers_service.sync_market_websocket()
 
+    if _closing.is_set():
+        return False, "Still closing the previous position. Wait until it is flat."
     if is_engine_running():
         return False, "Strategy engine is already running."
 
-    stale = repository.finalize_stale_open_trades()
-    if stale:
-        _log_app(
-            f"Cleared {len(stale)} stale open trade(s) before session start",
-            {"trade_ids": stale},
-        )
+    with _tick_lock:
+        stale = repository.finalize_stale_open_trades()
+        if stale:
+            _log_app(
+                f"Cleared {len(stale)} stale open trade(s) before session start",
+                {"trade_ids": stale},
+            )
 
-    _sync_open_position_from_db()
+        _sync_positions_from_db()
+        _run_reconcile()
 
-    _stop_event.clear()
-    repository.set_strategy_running(True)
-    _thread = threading.Thread(target=_run_loop, name="strategy-engine", daemon=True)
-    _thread.start()
+        repository.set_strategy_running(True)
+        _start_thread()
     _log_app("Strategy started via engine")
     return True, ""
 
 
-def stop(square_off: bool = True, exit_reason: str = "SESSION") -> tuple[bool, str]:
+def _finish_stop() -> None:
+    """Everything is flat and settled: actually shut down."""
+    global _logout_when_flat
+    logout, _logout_when_flat = _logout_when_flat, False
     _stop_event.set()
+    fyers_order_ws.activity.set()
+    _closing.clear()
     repository.set_strategy_running(False)
-
-    if square_off:
-        _square_off_all_open_positions(exit_reason)
-
-    if _thread and _thread.is_alive():
-        _thread.join(timeout=3.0)
-
     reset_session_state()
+    if logout:
+        fyers_service.reset_session_state()
+        repository.set_api_connected(False)
     _log_app("Strategy stopped via engine")
+
+
+def stop(
+    square_off: bool = True,
+    exit_reason: str = "SESSION",
+    logout_when_flat: bool = False,
+) -> tuple[bool, str]:
+    """
+    Stop trading. Returns (True, "") once flat and shut down. Returns (False, why)
+    when an exit was rejected or is unconfirmed: new entries are blocked, but the
+    engine stays logged in and keeps retrying, then shuts itself down.
+    """
+    global _closing_reason, _logout_when_flat
+
+    _closing_reason = exit_reason
+    _logout_when_flat = _logout_when_flat or logout_when_flat
+    _closing.set()  # before the lock, so an entry in progress gives up its wait
+    with _tick_lock:
+        if square_off:
+            if fyers_service.is_connected():
+                _process_pending_leg_cancels()
+                _resolve_unknown_orders()
+                square_off_all_open_trades(exit_reason)
+                _process_flattens()
+            if _needs_attention():
+                repository.set_strategy_running(True)
+                if not is_engine_running():
+                    _start_thread()
+                message = " ".join(get_alerts()) or "Position is still being closed."
+                _log_app(f"Stop is waiting for the position to close: {message}")
+                return False, message
+        thread = _thread
+        _finish_stop()
+
+    if thread and thread is not threading.current_thread() and thread.is_alive():
+        thread.join(timeout=3.0)
     return True, ""
+
+
+def is_closing() -> bool:
+    return _closing.is_set()
+
+
+def resume_unfinished_exit() -> bool:
+    """After a restart: carry on with an exit that was not confirmed before it."""
+    if is_engine_running() or _closing.is_set() or not fyers_service.is_connected():
+        return False
+    trades = repository.list_open_trades_today()
+    unfinished = [t for t in trades if t.get("exit_pending_reason")]
+    if unfinished and len(unfinished) < len(trades):
+        # The other trade is healthy: finish only the exit that was under way.
+        with _tick_lock:
+            for pos in _sync_positions_from_db():
+                if pos.exit_pending_reason:
+                    _exit_trade(pos, pos.exit_pending_reason)
+        return True
+    reason = unfinished[0]["exit_pending_reason"] if unfinished else None
+    if not reason:
+        if trades or not (_open_flattens() or order_manager.active_orders()):
+            return False
+        _run_reconcile()
+        if not _has_unsettled_orders():
+            return False
+    _log_app("Resuming an exit that was not finished before the restart")
+    stop(exit_reason=reason or "SESSION")
+    return True
 
 
 def reset_session_state() -> None:
     """Clear in-memory strategy flags after Stop."""
-    global _open_position, _last_signal, _last_tick_at, _thread, _last_scanner_bias
-    global _last_index_block_key
+    global _last_signal, _last_tick_at, _thread, _last_scanner_bias
+    global _last_index_block_key, _funds_changed_at
 
+    _retry_at.clear()
+    _exit_errors.clear()
+    _reported.clear()
+    _position_mismatch.clear()
+    _position_mismatch_hits.clear()
+    _funds_changed_at = float("-inf")
     with _lock:
-        _open_position = None
+        _positions.clear()
         _last_signal = None
         _last_scanner_bias = None
         _last_index_block_key = None

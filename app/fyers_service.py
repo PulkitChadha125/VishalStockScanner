@@ -22,7 +22,7 @@ if _root not in sys.path:
 import FyresIntegration as fyi  # noqa: E402
 
 from app.fyers_credentials import load_credentials
-from app import fyers_market_ws, market_tz, repository
+from app import fyers_market_ws, fyers_order_ws, market_tz, repository
 
 _connected = False
 _last_balance: float | None = None
@@ -50,6 +50,9 @@ _book_refresh_thread: threading.Thread | None = None
 
 LTP_WS_MAX_AGE_SEC = 15.0
 LTP_QUOTES_MIN_INTERVAL_SEC = 2.0
+# Ask REST for a price only when the WebSocket has been silent this long.
+LTP_STALE_SEC = 12.0
+LTP_OPEN_TRADE_STALE_SEC = 3.0
 LTP_QUOTES_MAX_AGE_SEC = 30.0
 
 _ltp_quotes_cache: dict[str, tuple[float, float]] = {}
@@ -106,6 +109,7 @@ def login_from_csv() -> tuple[bool, str, float | None]:
     _last_balance = bal
     _last_balance_detail = detail
     _start_market_websocket()
+    fyers_order_ws.start()
     _start_book_refresh_thread()
     return True, "", bal
 
@@ -113,6 +117,7 @@ def login_from_csv() -> tuple[bool, str, float | None]:
 def logout() -> None:
     global _connected, _last_balance, _last_balance_detail
     _stop_book_refresh_thread()
+    fyers_order_ws.stop()
     _stop_market_websocket()
     clear_depth_cache()
     _connected = False
@@ -184,17 +189,53 @@ def _stop_book_refresh_thread() -> None:
     _book_refresh_stop.set()
 
 
+def _names_with_stale_ltp(names: list[str]) -> list[str]:
+    """
+    The WebSocket already streams LTP, so REST quotes are only spent on names it has
+    gone quiet on. Symbols in open trades are kept fresher than the rest.
+    """
+    open_names = {
+        t["symbol_name"].upper() for t in repository.list_open_trades_today()
+    }
+    stale: list[str] = []
+    for name in names:
+        limit = LTP_OPEN_TRADE_STALE_SEC if name.upper() in open_names else LTP_STALE_SEC
+        ltp, age = fyers_market_ws.get_ltp_with_age(name)
+        if ltp is None or age is None or age > limit:
+            stale.append(name)
+    return stale
+
+
 def _book_refresh_loop() -> None:
     while not _book_refresh_stop.is_set():
         try:
             if is_connected() and market_tz.session_status().get("market_open"):
                 names = _all_market_symbol_names()
                 if names:
-                    refresh_ltps_via_quotes(names)
+                    stale = _names_with_stale_ltp(names)
+                    if stale:
+                        refresh_ltps_via_quotes(stale)
                     tick_book_totals_refresh(names)
         except Exception as e:
             print(f"[Book REST] refresh error: {e}", flush=True)
         _book_refresh_stop.wait(DEPTH_MIN_INTERVAL_SEC)
+
+
+def _available_balance(rows: Any) -> float | None:
+    """
+    Money free for a new order. FYERS returns one row per heading, found by title:
+    the first row is Total Balance, which includes money already in use.
+    """
+    amounts: dict[str, float] = {}
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and row.get("equityAmount") is not None:
+            title = str(row.get("title") or "").strip().lower()
+            amounts[title] = float(row["equityAmount"])
+    if "available balance" in amounts:
+        return amounts["available balance"]
+    if "total balance" in amounts and "utilized amount" in amounts:
+        return amounts["total balance"] - amounts["utilized amount"]
+    return None
 
 
 def fetch_balance() -> tuple[float | None, dict[str, Any] | None]:
@@ -212,32 +253,9 @@ def fetch_balance() -> tuple[float | None, dict[str, Any] | None]:
     if not isinstance(res, dict) or res.get("s") != "ok":
         return None, res if isinstance(res, dict) else {"raw": str(res)}
 
-    fund = res.get("fund_limit") or res.get("data") or res
-    available = None
-    if isinstance(fund, list) and fund:
-        row = fund[0]
-        if isinstance(row, dict):
-            for key in (
-                "equityAmount",
-                "availableBalance",
-                "available_balance",
-                "balance",
-                "limit",
-            ):
-                if key in row and row[key] is not None:
-                    available = float(row[key])
-                    break
-    elif isinstance(fund, dict):
-        for key in (
-            "equityAmount",
-            "availableBalance",
-            "available_balance",
-            "balance",
-            "limit",
-        ):
-            if key in fund and fund[key] is not None:
-                available = float(fund[key])
-                break
+    available = _available_balance(res.get("fund_limit"))
+    if available is None:
+        print("[FUNDS] FYERS reply has no Available Balance row", flush=True)
 
     _last_balance = available
     _last_balance_detail = res
@@ -690,10 +708,14 @@ def round_to_tick(price: float, mode: str = "nearest") -> float:
     return round(max(ticks, 1) * TICK_SIZE, 2)
 
 
-def place_market_order(symbol_name: str, side: int, quantity: int = 1) -> dict:
+def place_market_order(
+    symbol_name: str, side: int, quantity: int = 1, order_tag: str = "market"
+) -> dict:
     """side: 1 buy, -1 sell. order type 2 = market. Returns request + response."""
     sym = to_fyers_symbol(symbol_name)
-    return fyi.place_order_with_meta(sym, quantity, ORDER_TYPE_MARKET, side, 0)
+    return fyi.place_order_with_meta(
+        sym, quantity, ORDER_TYPE_MARKET, side, 0, 0, order_tag
+    )
 
 
 def place_limit_order(
@@ -738,6 +760,16 @@ def place_sl_limit_order(
         round_to_tick(trigger_price),
         order_tag,
     )
+
+
+def modify_order_price(order_id: str, limit_price: float) -> dict:
+    """Re-price a pending limit order (quantity untouched)."""
+    if not is_connected():
+        return {
+            "request": {"id": str(order_id)},
+            "response": {"s": "error", "message": "Fyers not connected"},
+        }
+    return fyi.modify_order_price_with_meta(order_id, round_to_tick(limit_price))
 
 
 def cancel_order(order_id: str) -> dict:
@@ -799,7 +831,62 @@ def _normalize_order_row(row: dict) -> dict:
         "stop_price": _num("stopPrice"),
         "order_type": row.get("type"),
         "message": row.get("message"),
+        "order_tag": _strip_tag_prefix(row.get("orderTag")),
+        "symbol": row.get("symbol"),
+        "side": row.get("side"),
     }
+
+
+def _strip_tag_prefix(tag: Any) -> str:
+    """Fyers stores our tag "ABC" as "1:ABC"."""
+    text = str(tag or "")
+    return text.split(":", 1)[1] if ":" in text else text
+
+
+def fetch_order_book() -> dict[str, Any]:
+    """Today's full orderbook: {"error": ...} or {"orders": [normalized rows]}."""
+    if not is_connected():
+        return {"error": "not_connected", "orders": []}
+    try:
+        response = fyi.fyers.orderbook()
+    except Exception as e:
+        return {"error": str(e), "orders": []}
+    if not isinstance(response, dict) or response.get("s") != "ok":
+        return {"error": response or "no reply", "orders": []}
+    book = response.get("orderBook") or response.get("orderbook") or []
+    return {"orders": [_normalize_order_row(r) for r in book if isinstance(r, dict)]}
+
+
+def fetch_net_position(symbol_name: str) -> dict[str, Any]:
+    """
+    Intraday position at Fyers for one symbol:
+      {"ok": False} when it could not be read,
+      {"ok": True, "found": bool, "net": +long/-short, "buy_qty", "sell_qty"}.
+    """
+    if not is_connected():
+        return {"ok": False, "error": "not_connected"}
+    try:
+        response = fyi.fyers.positions()
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    if not isinstance(response, dict) or response.get("s") != "ok":
+        return {"ok": False, "error": response}
+
+    sym = to_fyers_symbol(symbol_name)
+    result = {"ok": True, "found": False, "net": 0.0, "buy_qty": 0.0, "sell_qty": 0.0}
+    for row in response.get("netPositions") or []:
+        if not isinstance(row, dict) or row.get("symbol") != sym:
+            continue
+        if str(row.get("productType") or "INTRADAY").upper() != "INTRADAY":
+            continue
+        try:
+            result["net"] += float(row.get("netQty") or 0)
+            result["buy_qty"] += float(row.get("buyQty") or 0)
+            result["sell_qty"] += float(row.get("sellQty") or 0)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "unreadable position row"}
+        result["found"] = True
+    return result
 
 
 def fetch_order_states(order_ids: list[str]) -> dict[str, Any]:

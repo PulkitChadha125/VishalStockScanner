@@ -85,6 +85,9 @@ def _tick():
             repository.set_api_connected(False)
             _log("Auto-login failed", {"error": err})
 
+    # App restarted halfway through closing a position: finish the job.
+    strategy_engine.resume_unfinished_exit()
+
     # Auto start once/day only within grace window after start_time (e.g. 09:30–10:00).
     # Do not auto-start on every app open mid-session — user uses Start for that.
     if _in_auto_start_window(now_t, start_t, stop_t) and _started_date != tkey:
@@ -112,21 +115,17 @@ def _tick():
 
     # Auto stop once/day at or after configured stop time — always square off open trades.
     if now_t >= stop_t and _eod_handled_date != tkey:
-        closed = strategy_engine.square_off_all_open_trades("EOD")
         stale = repository.finalize_stale_open_trades()
-
-        if strategy_engine.is_engine_running():
-            strategy_engine.stop(square_off=False, exit_reason="EOD")
-        else:
-            repository.set_strategy_running(False)
-            strategy_engine.reset_session_state()
-
+        # If an exit is rejected the engine keeps retrying on its own after this.
+        stopped, problem = strategy_engine.stop(square_off=True, exit_reason="EOD")
         _log(
-            "Auto-stopped strategy at configured stop time (open positions squared off)",
+            "Auto-stopped strategy at configured stop time (open positions squared off)"
+            if stopped
+            else "Stop time reached but the position is NOT closed yet — still retrying",
             {
                 "stop_time": settings["stop_time"],
-                "today_closed": closed,
                 "prior_day_closed": stale,
+                "problem": problem or None,
             },
         )
         _eod_handled_date = tkey

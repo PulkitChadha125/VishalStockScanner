@@ -323,8 +323,9 @@ def _market_book_response():
     strategy_running = bool(engine_status.get("is_running"))
     can_trade = bool(engine_status.get("can_take_more_trades"))
     vwap_enabled = bool(engine_status.get("vwap_enabled", True))
-    open_position = engine_status.get("open_position")
-    open_symbol = open_position["symbol_name"] if open_position else None
+    open_symbol = ", ".join(
+        p["symbol_name"] for p in engine_status.get("open_positions") or []
+    ) or None
 
     try:
         scanner_bias, scanner_info = scanner_service.get_live_bias()
@@ -345,7 +346,7 @@ def _market_book_response():
     }
 
     try:
-        index_allowed, index_info = index_scanner_service.get_index_bias()
+        index_allowed, index_info = index_scanner_service.get_entry_permission()
         index_gate = {
             "allowed_signal": index_allowed,
             "skipped": bool(index_info.get("skipped")),
@@ -364,9 +365,9 @@ def _market_book_response():
 
     if not strategy_running:
         trade_block_reason = "Strategy is stopped — click Start to take trades"
-    elif open_symbol:
+    elif open_symbol and not can_trade:
         trade_block_reason = (
-            f"Open trade in {open_symbol} — waiting for SL, target, or time exit"
+            f"Open trade in {open_symbol} — waiting for it to close"
         )
     elif not can_trade:
         taken = engine_status.get("trades_taken_today", 0)
@@ -409,7 +410,7 @@ def _market_book_response():
             "index_gate": index_gate,
             "symbols": rows,
             "strategy_running": strategy_running,
-            "can_take_trades": can_trade and strategy_running and not open_symbol,
+            "can_take_trades": can_trade and strategy_running,
             "trade_block_reason": trade_block_reason,
             "open_position_symbol": open_symbol,
         }

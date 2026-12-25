@@ -84,7 +84,48 @@ def init_db(database_path: Path) -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 symbol_name TEXT NOT NULL,
                 display_name TEXT NOT NULL DEFAULT '',
-                time_frame TEXT NOT NULL
+                time_frame TEXT NOT NULL,
+                purpose TEXT NOT NULL DEFAULT 'entry'  -- 'entry' or 'exit' filter
+            );
+
+            -- Every order this app sends, written BEFORE it is sent. client_key is the
+            -- idempotency key and also travels to Fyers as the order tag.
+            CREATE TABLE IF NOT EXISTS broker_orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_key TEXT NOT NULL UNIQUE,
+                trade_id INTEGER,
+                purpose TEXT NOT NULL,
+                symbol_name TEXT NOT NULL,
+                side INTEGER NOT NULL,
+                quantity INTEGER NOT NULL,
+                order_type TEXT NOT NULL,
+                limit_price REAL,
+                trigger_price REAL,
+                order_id TEXT,
+                status TEXT NOT NULL,
+                filled_qty REAL NOT NULL DEFAULT 0,
+                avg_price REAL,
+                message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_broker_orders_trade
+                ON broker_orders (trade_id);
+            CREATE INDEX IF NOT EXISTS idx_broker_orders_order
+                ON broker_orders (order_id);
+            CREATE INDEX IF NOT EXISTS idx_broker_orders_status
+                ON broker_orders (status);
+
+            -- Shares that must be traded back out of (an exit leg over-filled).
+            CREATE TABLE IF NOT EXISTS pending_flattens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trade_id INTEGER,
+                symbol_name TEXT NOT NULL,
+                side INTEGER NOT NULL,
+                quantity INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                done INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
             );
 
             INSERT OR IGNORE INTO strategy_settings (id, start_time, stop_time)
@@ -235,18 +276,29 @@ def init_db(database_path: Path) -> None:
         conn.execute(
             "UPDATE scanner_settings SET volume_difference = 0 WHERE volume_difference IS NULL"
         )
-        # One row per index + timeframe, so two simultaneous Adds cannot both land.
+        # Indexes added before the exit filter existed are all entry filters.
+        try:
+            conn.execute(
+                "ALTER TABLE index_scanner_settings "
+                "ADD COLUMN purpose TEXT NOT NULL DEFAULT 'entry'"
+            )
+        except sqlite3.OperationalError:
+            pass
+        conn.execute("DROP INDEX IF EXISTS idx_index_scanner_symbol_tf")
+        # One row per filter + index + timeframe, so two simultaneous Adds cannot
+        # both land.
         conn.execute(
             """
             DELETE FROM index_scanner_settings WHERE id NOT IN (
-                SELECT MIN(id) FROM index_scanner_settings GROUP BY symbol_name, time_frame
+                SELECT MIN(id) FROM index_scanner_settings
+                GROUP BY purpose, symbol_name, time_frame
             )
             """
         )
         conn.execute(
             """
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_index_scanner_symbol_tf
-            ON index_scanner_settings (symbol_name, time_frame)
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_index_scanner_purpose_symbol_tf
+            ON index_scanner_settings (purpose, symbol_name, time_frame)
             """
         )
         conn.commit()
@@ -289,6 +341,7 @@ def index_scanner_row_to_dict(row: sqlite3.Row) -> dict:
         "symbol_name": row["symbol_name"],
         "display_name": row["display_name"] or row["symbol_name"],
         "time_frame": row["time_frame"],
+        "purpose": row["purpose"],
     }
 
 
@@ -376,6 +429,9 @@ def trade_row_to_dict(row: sqlite3.Row) -> dict:
         "vwap_band_high": details.get("vwap_band_high"),
         "vwap_band_passed": details.get("vwap_band_passed"),
         "index_gate": details.get("index_gate"),
+        "index_exit_gate": details.get("index_exit_gate"),
+        "index_exit_at": details.get("index_exit_at"),
+        "entry_filled_at": details.get("entry_filled_at"),
         "entry_limit_price": details.get("entry_limit_price"),
         "entry_order_type": details.get("entry_order_type"),
         "stop_loss_pct": details.get("stop_loss_pct"),
@@ -409,6 +465,10 @@ def trade_row_to_dict(row: sqlite3.Row) -> dict:
         "exit_leg_state": details.get("exit_leg_state"),
         "exit_leg_cancels": details.get("exit_leg_cancels"),
         "exit_via": details.get("exit_via"),
+        "ordered_quantity": details.get("ordered_quantity"),
+        "opened_alongside": details.get("opened_alongside"),
+        "exit_pending_reason": details.get("exit_pending_reason"),
+        "entry_cancel_reason": details.get("entry_cancel_reason"),
         "available_balance": details.get("available_balance"),
         "leverage_multiplier": details.get("leverage_multiplier"),
         "exposure": details.get("exposure"),

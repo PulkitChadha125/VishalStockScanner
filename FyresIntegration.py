@@ -256,11 +256,31 @@ def automated_login(client_id, secret_key, FY_ID, TOTP_KEY, PIN, redirect_uri):
     access_token = gen["access_token"]
     print("access_token obtained (length %d)" % len(str(access_token)))
     fyers = fyersModel.FyersModel(client_id=client_id, is_async=False, token=access_token, log_path=os.getcwd())
+    _apply_http_timeout(fyers)
     prof = fyers.get_profile()
     if isinstance(prof, dict):
         print("profile status:", {"s": prof.get("s"), "code": prof.get("code"), "message": prof.get("message")})
     else:
         print("profile status: <unknown>")
+
+
+# The SDK sends requests without a timeout; a dead connection would freeze the engine.
+HTTP_TIMEOUT_SEC = 10
+
+
+def _apply_http_timeout(model) -> None:
+    session = getattr(getattr(model, "service", None), "session", None)
+    if session is None or getattr(session, "_has_default_timeout", False):
+        return
+    original = session.request
+
+    def request(method, url, **kwargs):
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = HTTP_TIMEOUT_SEC
+        return original(method, url, **kwargs)
+
+    session.request = request
+    session._has_default_timeout = True
 
 
 def ensure_fyers_session(client_id: str, token: str) -> tuple[bool, str]:
@@ -276,6 +296,7 @@ def ensure_fyers_session(client_id: str, token: str) -> tuple[bool, str]:
             token=access_token,
             log_path=os.getcwd(),
         )
+        _apply_http_timeout(fyers)
         prof = fyers.get_profile()
         if isinstance(prof, dict) and prof.get("s") == "ok":
             return True, ""
@@ -771,7 +792,14 @@ def _execute_order(data):
     print("type: ", data["type"])
     print("side: ", data["side"])
     print("Order data: ", data)
-    response = fyers.place_order(data=data)
+    try:
+        response = fyers.place_order(data=data)
+    except Exception as e:
+        response = {"s": "error", "message": str(e), "no_reply": True}
+    # On a timeout / broken reply the SDK hands back its own placeholder error. That
+    # is not a rejection: the order may well be live at the exchange.
+    if response is getattr(getattr(fyers, "service", None), "error_resp", None):
+        response = {**response, "no_reply": True}
     print("response: ", response)
     if isinstance(response, dict) and response.get("s") == "error":
         msg = str(response.get("message") or "")
@@ -808,6 +836,21 @@ def cancel_order_with_meta(order_id):
     except Exception as e:
         response = {"s": "error", "message": str(e)}
     print("Cancel response:", response)
+    return {"request": data, "response": response}
+
+
+def modify_order_price_with_meta(order_id, limit_price):
+    """
+    Move a pending limit order to a new price. qty is left out on purpose: Fyers
+    keeps the original value for any field that is not sent.
+    """
+    data = {"id": str(order_id), "type": 1, "limitPrice": float(limit_price)}
+    print("Modify order:", data)
+    try:
+        response = fyers.modify_order(data=data)
+    except Exception as e:
+        response = {"s": "error", "message": str(e)}
+    print("Modify response:", response)
     return {"request": data, "response": response}
 
 

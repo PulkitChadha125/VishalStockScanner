@@ -15,6 +15,7 @@ const els = {
   vwapEnabled: document.getElementById("strategy-vwap-enabled"),
   leverage: document.getElementById("strategy-leverage"),
   hint: document.getElementById("strategy-hint"),
+  alert: document.getElementById("strategy-alert"),
 };
 
 const hasFullStrategyBar = Boolean(
@@ -73,8 +74,14 @@ function renderState() {
 
   els.strategyStatus.dataset.state = running ? "running" : "stopped";
   els.strategyStatus.querySelector(".status-pill__text").textContent = running
-    ? "Running"
+    ? (state.closing ? "Closing" : "Running")
     : "Stopped";
+
+  if (els.alert) {
+    const alerts = state.alerts || [];
+    els.alert.hidden = alerts.length === 0;
+    els.alert.textContent = alerts.join("\n");
+  }
 
   if (els.balanceStatus) {
     const balText =
@@ -300,6 +307,14 @@ if (els.btnStop) {
   els.btnStop.addEventListener("click", async () => {
   try {
     const body = await apiRequest(`${STRATEGY_API}/stop`, { method: "POST" });
+    if (body.closing) {
+      // An exit was rejected: still logged in and retrying.
+      state = body;
+      renderState();
+      updatePolling();
+      showAppToast(body.message);
+      return;
+    }
     state = {
       ...body,
       api_connected: false,

@@ -44,7 +44,7 @@ Each second during the trading window, the engine:
 3. If the **VWAP** switch is on, checks the entry pocket + previous-close direction for that same side
 4. Checks the **Index Scanner**: every index's last closed candle must be **green for BUY** / **red for SELL** (skipped when no index is added)
 5. Sizes the order from **account balance × leverage**
-6. Enters at most **one trade at a time**, **one counted trade per symbol per day**, and respects the daily max
+6. Holds at most **two trades at a time** (the second only with money a partly filled trade left free), **one counted trade per symbol per day**, and respects the daily max
 7. Parks the **target and stop loss as live orders at the broker** and cancels the loser when one fills
 
 ### Core rules
@@ -55,7 +55,7 @@ Each second during the trading window, the engine:
 | **Scanner settings** | Per symbol: name, timeframe, volume difference — used only for macro bias, never for placing trades |
 | **Scanner bias** | Live depth signal per scanner symbol; a side needs a **majority** (`floor(n/2)+1`) to unlock entries in that direction |
 | **Trading window** | Strategy runs only between **start time** and **stop time** (e.g. 09:30–15:00) |
-| **One open trade** | Only **one active trade at a time** across the watchlist, and no new entry until its exit legs are settled |
+| **Two open trades** | Normally one. A second stock may be traded when the first was only partly filled, or when one of two trades closes. Never more than two |
 | **One trade per symbol / day** | After a counted trade in a symbol exits, that symbol is done until the next IST day. Unfilled or rejected limits do not lock it. |
 | **Max trades per day** | **Universe-wide** daily cap (e.g. **5** different stocks if max is 5). Resets the next IST day. |
 | **Position size** | `quantity = floor(available_balance × leverage_multiplier / share_price)` |
@@ -208,6 +208,7 @@ Vishal Project 1/
 ├── requirements.txt
 ├── README.md
 ├── STRATEGY.md              # Every trading condition and switch
+├── CLAUDE.md                # Project guide: working rules, decisions, history, open points
 ├── scanner.csv              # Bootstrap scanner list (Name, Timeframe, Volume Diff) — optional
 ├── FyersCredentials.csv     # FYERS API credentials (keep private)
 ├── FyresIntegration.py      # Raw FYERS SDK layer (orders, cancel, orderbook, websockets)
@@ -223,6 +224,8 @@ Vishal Project 1/
 │   ├── fyers_credentials.py
 │   ├── fyers_service.py
 │   ├── fyers_market_ws.py
+│   ├── fyers_order_ws.py    # Order updates (wakes the engine; REST stays the truth)
+│   ├── order_manager.py     # Order keys, lost-reply lookup, reconciliation
 │   ├── strategy_engine.py
 │   ├── strategy_scheduler.py
 │   ├── order_logger.py
@@ -239,6 +242,11 @@ Vishal Project 1/
 │   └── js/                  # symbols, scanner, index_scanner, strategy, market_book, order_logs, logs
 ├── tests/
 │   ├── test_end_to_end.py   # End-to-end order flow test (fake broker)
+│   ├── test_order_recovery.py # Partial fills, rejected exits, lost replies, restarts
+│   ├── test_index_exit.py     # Index exit filter and re-entry locks
+│   ├── test_two_trades.py     # Two open trades
+│   ├── test_app_features.py   # Every page and API route
+│   ├── test_market_simulation.py # 60 random market days with FYERS faults
 │   └── stress_test.py       # Load, concurrency and memory-leak test (fake broker)
 └── data/
     └── symbols.db
@@ -352,17 +360,43 @@ It runs entirely offline against a **temporary database** (it aborts if it is no
 
 Exit code is `0` when every check passes.
 
+### Order failure test
+
+```powershell
+.\.venv\Scripts\python.exe tests\test_order_recovery.py
+```
+
+Partial fills, rejected and lost orders, failed cancels, restarts, and Stop while an exit is failing. Each scenario checks the shares really held at the fake broker.
+
+### Index exit test
+
+```powershell
+.\.venv\Scripts\python.exe tests\test_index_exit.py
+```
+
+Closing on index candles, the re-entry locks, restarts, and rejected exits, on a fake clock.
+
+### Two trades, features and market simulation
+
+```powershell
+.\.venv\Scripts\python.exe tests\test_two_trades.py
+.\.venv\Scripts\python.exe tests\test_app_features.py
+.\.venv\Scripts\python.exe tests\test_market_simulation.py
+```
+
+The feature test fails if any route was never called. The simulation trades 60 random days; half of them include rejected orders, lost replies, refused cancels, FYERS outages and app restarts. After every tick it compares the shares really held with the app, and at the end of each day the recorded P&L with the money that really moved.
+
 ### Stress / leak test
 
 ```powershell
 .\.venv\Scripts\python.exe tests\stress_test.py
 ```
 
-Also offline (fake broker, temporary database). Takes about 10 minutes:
+Also offline (fake broker, temporary database). Add `engine` or `http` to run one part; the two can run at the same time:
 
 | Phase | What it does | Pass criteria |
 |-------|--------------|---------------|
-| Engine soak | 400 full trade lifecycles (entry → fill → exit legs → OCO cancel) plus blocked / idle ticks | All lifecycles complete; Python heap flat after warm-up |
+| Engine soak | 400 full trade lifecycles (entry → fill → exit legs → OCO cancel), every other one with two open trades, plus blocked / idle ticks | All lifecycles complete; Python heap flat after warm-up |
 | HTTP load | 32 threads × 3 × 30 s hitting every page and API (reads, index/symbol CRUD, app logs) while the real engine thread ticks | No 5xx or exceptions; heap flat; no thread leak |
 | Duplicate race | 24 simultaneous `POST /api/index-scanner` of the same index | Exactly one row created, the rest get `400` |
 
@@ -475,7 +509,7 @@ CIPLA,1m,25000
 | PUT | `/api/index-scanner/<id>` | Update index |
 | DELETE | `/api/index-scanner/<id>` | Delete index |
 
-**Body:** `{"symbol_name": "NSE:NIFTYPHARMA-INDEX", "time_frame": "15m"}`. A plain name such as `nifty pharma` becomes `NSE:NIFTYPHARMA-INDEX`. Timeframes: `1m 2m 3m 5m 10m 15m 20m 30m 45m 1h 2h 3h 4h 1d` (Fyers history resolutions). The same index + timeframe cannot be added twice.
+**Body:** `{"symbol_name": "NSE:NIFTYPHARMA-INDEX", "time_frame": "15m"}`. A plain name such as `nifty pharma` becomes `NSE:NIFTYPHARMA-INDEX`. Timeframes: `1m 2m 3m 5m 10m 15m 20m 30m 45m 1h 2h 3h 4h 1d` (Fyers history resolutions). The same index + timeframe cannot be added twice to one filter. Add `"purpose": "exit"` for the exit filter (default `entry`; `1d` is not allowed for exit); list it with `GET /api/index-scanner?purpose=exit`.
 
 ### Logs — `/api/logs`
 
@@ -486,6 +520,7 @@ CIPLA,1m,25000
 | DELETE | `/api/logs/orders/<trade_id>` | Delete one trade log |
 | DELETE | `/api/logs/orders` | Delete trades matching the current filter |
 | POST | `/api/logs/orders` | Record an order |
+| GET | `/api/logs/broker-orders` | Today's orders with key, FYERS status and filled quantity |
 | GET | `/api/logs/app` | List app logs, newest first (newest 1,000; `?limit=` up to 10,000) |
 | POST | `/api/logs/app` | Record activity |
 
@@ -499,9 +534,11 @@ SQLite file: `data/symbols.db`
 |-------|---------|
 | `symbol_settings` | Watchlist: symbol, timeframe, volume_difference, SL%, target%, **entry_range_down_pct**, **entry_range_up_pct** |
 | `scanner_settings` | Scanner: symbol, timeframe, volume_difference |
-| `index_scanner_settings` | Index Scanner: Fyers index symbol, display name, timeframe |
+| `index_scanner_settings` | Index Scanner: Fyers index symbol, display name, timeframe, filter (`entry` / `exit`) |
 | `strategy_settings` | Single row: times, max trades, timezone, `vwap_enabled`, `leverage_multiplier`, running/API flags |
 | `trades` | Open/closed trades with a JSON `details` blob |
+| `broker_orders` | Every order sent: unique key, FYERS id, status, filled quantity, average price |
+| `pending_flattens` | Extra shares from a double fill that are being closed |
 | `order_logs` | Order audit trail (entry, legs, cancels, exits) |
 | `app_logs` | User and system activity |
 
@@ -520,7 +557,7 @@ SQLite file: `data/symbols.db`
 
 On first run, if `scanner_settings` is empty and `scanner.csv` exists in the project root, symbols are imported automatically.
 
-The database runs in **WAL** mode with a 30 s lock timeout, so the engine thread, scheduler and API requests can write at the same time without `database is locked` errors. `index_scanner_settings` has a unique index on `(symbol_name, time_frame)`.
+The database runs in **WAL** mode with a 30 s lock timeout, so the engine thread, scheduler and API requests can write at the same time without `database is locked` errors. `index_scanner_settings` has a unique index on `(purpose, symbol_name, time_frame)`.
 
 ---
 
@@ -531,7 +568,8 @@ The database runs in **WAL** mode with a 30 s lock timeout, so the engine thread
 ```python
 from app import fyers_service
 
-# Market entry (side: 1 buy, -1 sell)
+# From the engine always go through order_manager.submit(trade_id, purpose, ...), which
+# tracks the order and prevents duplicates. The raw calls are:
 fyers_service.place_market_order("ACC", 1, 10)
 
 # Target leg
@@ -666,7 +704,7 @@ The last check before the entry is sent, after the scanner, depth and VWAP gates
 - **First candle of the day:** an index waits until its first candle has closed (5m → 09:20, 15m → 09:30, 1h → 10:15). Until then no entry is sent.
 - **Fetching:** the Fyers history API is called once per index when a new candle closes and cached until the next close. A candle Fyers has not published yet is retried every 3 s (every 20 s after a minute) and an older candle is never used instead. `1d` uses the previous session's daily candle.
 - A blocked entry sends no order, does not count toward max trades and does not lock the symbol — it is re-checked on the next tick. The block is logged once per state as `INDEX BLOCK: ...` in App Logs.
-- Only affects **opening** a trade. Exits (target / SL legs, EOD) are unchanged. Each trade stores the index candles it was taken on (`index_gate`), shown as **Index candles** in the order log detail.
+- The entry filter only affects **opening** a trade. A separate **exit filter** list on the same page closes an open BUY when all its indexes are red, and an open SELL when all are green (see `STRATEGY.md`). Each trade stores the index candles it was taken on (`index_gate`), shown as **Index candles** in the order log detail.
 
 ### Step 5 — Position sizing
 
@@ -697,7 +735,7 @@ See [Order flow](#order-flow-entry-and-exits) for the fallback behavior when a l
 
 | Rule | Behavior |
 |------|----------|
-| **One open trade** | No new entry while any position is open |
+| **Two open trades** | A second only on money a partly filled trade left free; see `STRATEGY.md` section 9 |
 | **One trade per symbol / day** | After a counted trade exits, that same symbol cannot be entered again until the next IST day |
 | **Max trades / day** | Stop new entries when the daily cap is reached (resets next IST day) |
 | **Trading window** | No entries outside start–stop times |

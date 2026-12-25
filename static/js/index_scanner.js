@@ -1,5 +1,6 @@
 /**
- * Index Scanner page: manage indexes and show each one's last closed candle colour.
+ * Index Scanner page: manage the entry and exit index filters and show each index's
+ * last closed candle colour.
  */
 (function () {
   const API_BASE = "/api/index-scanner";
@@ -8,7 +9,7 @@
   const CUSTOM = "__custom__";
 
   const tbody = document.getElementById("index-tbody");
-  const emptyRow = document.getElementById("index-empty-row");
+  const exitTbody = document.getElementById("exit-tbody");
   const modal = document.getElementById("index-modal");
   const form = document.getElementById("index-form");
   const modalTitle = document.getElementById("index-modal-title");
@@ -18,8 +19,11 @@
   const customInput = document.getElementById("index-custom");
   const tfSelect = document.getElementById("index-timeframe");
   const reasonEl = document.getElementById("index-reason");
+  const exitReasonEl = document.getElementById("exit-reason");
+  const exitSignalEl = document.getElementById("exit-signal");
 
   let editingId = null;
+  let purpose = "entry"; // which filter the open form belongs to
   let statusTimer = null;
   let statusInFlight = false;
   let statusQueued = false;
@@ -94,9 +98,26 @@
     }
   }
 
-  function renderTable(rows) {
-    tbody.querySelectorAll("tr:not(#index-empty-row)").forEach((tr) => tr.remove());
-    emptyRow.hidden = rows.length > 0;
+  function renderExit(exit) {
+    const summary = exit.summary || {};
+    exitReasonEl.hidden = !summary.reason;
+    exitReasonEl.textContent = summary.reason || "";
+    // Coloured like the candles: red candles close a BUY, green ones close a SELL.
+    const candleSide = { BUY: "SELL", SELL: "BUY" }[exit.closes_side];
+    exitReasonEl.dataset.side = summary.skipped ? "off" : candleSide || "none";
+    if (summary.skipped) {
+      exitSignalEl.innerHTML = '<span class="tag tag--muted">Exit filter off</span>';
+    } else if (exit.closes_side) {
+      const cls = exit.closes_side === "BUY" ? "tag--sell" : "tag--buy";
+      exitSignalEl.innerHTML = `<span class="tag ${cls}">Closes ${exit.closes_side}</span>`;
+    } else {
+      exitSignalEl.innerHTML = '<span class="tag tag--muted">No exit</span>';
+    }
+  }
+
+  function renderTable(tbody, rows) {
+    tbody.querySelectorAll("tr:not(.empty-row)").forEach((tr) => tr.remove());
+    tbody.querySelector(".empty-row").hidden = rows.length > 0;
 
     rows.forEach((r) => {
       const tr = document.createElement("tr");
@@ -145,7 +166,10 @@
       if (!res.ok) throw new Error("status failed");
       const data = await res.json();
       renderSummary(data);
-      renderTable(data.symbols || []);
+      renderTable(tbody, data.symbols || []);
+      const exit = data.exit || {};
+      renderExit(exit);
+      renderTable(exitTbody, exit.symbols || []);
       document.getElementById("index-updated").textContent = `Updated: ${data.updated_at || "—"}`;
     } catch {
       toast("Could not load index scanner status.");
@@ -184,8 +208,14 @@
     if (custom) customInput.focus();
   }
 
-  function openModal(title, data = null) {
-    modalTitle.textContent = title;
+  function openModal(filter, data = null) {
+    purpose = filter;
+    const name = filter === "exit" ? "Exit Index" : "Entry Index";
+    modalTitle.textContent = `${data ? "Edit" : "Add"} ${name}`;
+    // A daily candle never closes during a trade, so it cannot be an exit.
+    Array.from(tfSelect.options).forEach((opt) => {
+      opt.hidden = opt.disabled = filter === "exit" && opt.value === "1d";
+    });
     formError.hidden = true;
     formError.textContent = "";
     editingId = data?.id ?? null;
@@ -194,7 +224,7 @@
     const isPreset = presets.some((p) => p.symbol === symbol);
     presetSelect.value = !symbol ? "" : isPreset ? symbol : CUSTOM;
     customInput.value = !symbol || isPreset ? "" : symbol;
-    tfSelect.value = data?.time_frame || "15m";
+    tfSelect.value = data?.time_frame || (filter === "exit" ? "1m" : "15m");
     customField.hidden = presetSelect.value !== CUSTOM;
 
     modal.classList.add("is-open");
@@ -218,10 +248,13 @@
   presetSelect.addEventListener("change", syncCustomField);
 
   document.getElementById("btn-add-index").addEventListener("click", () => {
-    openModal("Add Index");
+    openModal("entry");
+  });
+  document.getElementById("btn-add-exit-index").addEventListener("click", () => {
+    openModal("exit");
   });
 
-  tbody.addEventListener("click", async (e) => {
+  async function onTableClick(e) {
     const editBtn = e.target.closest("[data-edit]");
     const deleteBtn = e.target.closest("[data-delete]");
 
@@ -231,7 +264,8 @@
         toast("Could not load index.");
         return;
       }
-      openModal("Edit Index", await res.json());
+      const row = await res.json();
+      openModal(row.purpose, row);
       return;
     }
 
@@ -248,7 +282,9 @@
       toast("Index deleted.");
       await loadStatus();
     }
-  });
+  }
+  tbody.addEventListener("click", onTableClick);
+  exitTbody.addEventListener("click", onTableClick);
 
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -270,7 +306,7 @@
       const res = await fetch(wasEditing ? `${API_BASE}/${editingId}` : API_BASE, {
         method: wasEditing ? "PUT" : "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ symbol_name: symbol, time_frame: tfSelect.value }),
+        body: JSON.stringify({ symbol_name: symbol, time_frame: tfSelect.value, purpose }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Save failed");

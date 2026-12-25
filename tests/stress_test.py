@@ -3,11 +3,16 @@ Backend stress + leak test. Fake FYERS broker, temporary database, no live calls
 
     .venv\Scripts\python.exe tests/stress_test.py
 
-1. Engine soak: 400 full trade lifecycles (entry -> fill -> exit legs -> OCO)
-   plus blocked/idle ticks; Python heap must stay flat.
+1. Engine soak: 400 full trade lifecycles (entry -> fill -> exit legs -> OCO),
+   every other one with two trades open at once, plus blocked/idle ticks; Python heap must stay flat.
 2. HTTP load: 32 threads hammer every page and API (reads + CRUD) for 3 x 30s
    while the real engine thread ticks; no 5xx, heap flat, no thread leak.
 3. Duplicate race: 24 simultaneous POSTs of the same index -> exactly one row.
+
+Phases 1 and 2-3 are independent; run them at the same time to save time:
+
+    .venv\Scripts\python.exe tests/stress_test.py engine
+    .venv\Scripts\python.exe tests/stress_test.py http
 
 Exit code 0 when everything passes.
 """
@@ -17,7 +22,9 @@ import ctypes.wintypes as wt
 import gc
 import json
 import random
+import sqlite3
 import statistics
+import subprocess
 import sys
 import threading
 import time
@@ -35,6 +42,7 @@ from werkzeug.serving import make_server  # noqa: E402
 
 se, repo, iss, database = T.se, T.repository, T.iss, T.database
 RESULTS = {"fail": []}
+se.FUNDS_SETTLE_SEC = 0.0
 
 
 class PMC(ctypes.Structure):
@@ -113,6 +121,27 @@ def lifecycle(sym):
     return se.get_open_position() is None
 
 
+def two_trade_lifecycle(first, second):
+    """40 shares fill, FYERS cancels the rest, a second stock is traded alongside."""
+    T.BROKER.reset()
+    T.scanner_bias("BUY")
+    for sym, qty in ((first, 40), (second, 30)):
+        T.arm_entry(sym, "BUY", 100.10, fill_price=100.0)
+        se._tick()
+        T.disarm(sym, 100.10)
+        entry = T.BROKER.legs("LIMIT", "entry")[-1]
+        T.BROKER.fill(entry["id"], 100.0, qty)
+        T.BROKER.book[entry["id"]]["status"] = T.fyers_service.ORDER_STATUS_CANCELLED
+        se._tick()
+    if len(repo.list_open_trades_today()) != 2:
+        return False
+    for leg in T.BROKER.legs("LIMIT", "target"):
+        T.BROKER.fill(leg["id"], 102.0)
+        se._tick()
+    se._tick()
+    return not repo.list_open_trades_today()
+
+
 def engine_soak(cycles=400, idle_per_cycle=10):
     print("\n=== 1. Engine soak (full trade lifecycles + idle/blocked ticks) ===", flush=True)
     syms = T.WATCH_SYMBOLS
@@ -120,7 +149,11 @@ def engine_soak(cycles=400, idle_per_cycle=10):
     samples = []
     t0 = time.perf_counter()
     for i in range(cycles):
-        if lifecycle(syms[i % len(syms)]):
+        if i % 2:
+            done = two_trade_lifecycle(syms[i % len(syms)], syms[(i + 2) % len(syms)])
+        else:
+            done = lifecycle(syms[i % len(syms)])
+        if done:
             ok += 1
         # idle ticks: half with mixed index (blocked), half neutral scanner
         T.INDEX_CANDLES[("NSE:NIFTYPHARMA-INDEX", "15")][-1][4] = 99 if i % 2 else 101
@@ -137,7 +170,7 @@ def engine_soak(cycles=400, idle_per_cycle=10):
         T.BROKER.book.clear()
         if i == min(100, cycles // 2):
             snap_a = tracemalloc.take_snapshot()
-        if i % 50 == 0:
+        if i % (cycles // 8) == 0:
             samples.append((i, traced_mb(), rss_mb()))
             print(f"  cycle {i:4d}: traced {samples[-1][1]:.2f} MB, private {samples[-1][2]:.1f} MB", flush=True)
     dt = time.perf_counter() - t0
@@ -151,7 +184,7 @@ def engine_soak(cycles=400, idle_per_cycle=10):
         print("   ", st)
     growth = samples[-1][1] - samples[min(2, len(samples) - 1)][1]
     print(f"  traced growth after warm-up: {growth:+.3f} MB")
-    if growth > 1.0:
+    if growth > cycles / 400:  # 1 MB per 400 lifecycles
         fail(f"engine traced memory grew {growth:.2f} MB")
     return samples
 
@@ -277,9 +310,68 @@ def duplicate_race(workers=24):
         repo.delete_index_scanner_symbol(r["id"])
 
 
+def soak_without_disk_flushes(cycles=400):
+    """The soak measures memory, not disk: skip fsync on its throwaway database."""
+    connect = sqlite3.connect
+
+    def fast_connect(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.execute("PRAGMA synchronous=OFF")
+        return conn
+
+    sqlite3.connect = fast_connect
+    try:
+        engine_soak(cycles)
+    finally:
+        sqlite3.connect = connect
+
+
+def soak_in_parts(parts=4):
+    """The same 400 lifecycles, split over processes with their own databases."""
+    procs = [
+        subprocess.Popen(
+            [sys.executable, __file__, "engine-part"], text=True, encoding="utf-8",
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        for _ in range(parts)
+    ]
+    outputs = [None] * parts
+
+    def read(n):
+        outputs[n] = procs[n].communicate()[0]
+
+    readers = [threading.Thread(target=read, args=(n,)) for n in range(parts)]
+    [t.start() for t in readers]
+    [t.join() for t in readers]
+    for n, (proc, out) in enumerate(zip(procs, outputs), 1):
+        print(f"\n--- part {n}: exit {proc.returncode} ---")
+        print("\n".join(
+            line for line in out.splitlines()
+            if line.startswith(("  cycle", "  traced", "RESULT", "Traceback"))
+            or "lifecycles" in line or "FAIL" in line or "Error" in line
+        ))
+        if proc.returncode:
+            fail(f"engine part {n} failed")
+
+
+def finish():
+    print("\nRESULT:", "PASS" if not RESULTS["fail"] else f"FAIL {RESULTS['fail']}")
+    return 1 if RESULTS["fail"] else 0
+
+
 def main():
-    tracemalloc.start(25)
-    engine_soak()
+    phase = sys.argv[1] if len(sys.argv) > 1 else "all"
+    if phase not in ("all", "engine", "engine-part", "http"):
+        sys.exit("usage: stress_test.py [engine|http]")
+    tracemalloc.start()  # one frame: results are grouped by line only
+    if phase == "engine":
+        soak_in_parts()
+        return finish()
+    if phase == "engine-part":
+        soak_without_disk_flushes(100)
+        return finish()
+    if phase == "all":
+        soak_without_disk_flushes()
 
     # Engine back to a quiet state but running in its real thread for the HTTP phase.
     wipe_trades()
@@ -313,8 +405,7 @@ def main():
     duplicate_race()
     se.stop(square_off=True)
     server.shutdown()
-    print("\nRESULT:", "PASS" if not RESULTS["fail"] else f"FAIL {RESULTS['fail']}")
-    return 1 if RESULTS["fail"] else 0
+    return finish()
 
 
 if __name__ == "__main__":

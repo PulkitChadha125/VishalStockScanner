@@ -247,10 +247,13 @@ def replace_all_scanner_symbols(rows: list[dict]) -> list[dict]:
     return list_scanner_symbols()
 
 
-def list_index_scanner_symbols() -> list[dict]:
+def list_index_scanner_symbols(purpose: str | None = "entry") -> list[dict]:
+    """Indexes of the 'entry' or 'exit' filter; None returns both."""
     with get_connection() as conn:
         rows = conn.execute(
-            "SELECT * FROM index_scanner_settings ORDER BY id ASC"
+            "SELECT * FROM index_scanner_settings "
+            "WHERE purpose = COALESCE(?, purpose) ORDER BY id ASC",
+            (purpose,),
         ).fetchall()
     return [index_scanner_row_to_dict(r) for r in rows]
 
@@ -264,28 +267,31 @@ def get_index_scanner_symbol(index_id: int) -> dict | None:
     return index_scanner_row_to_dict(row) if row else None
 
 
-def find_index_scanner_symbol(symbol_name: str, time_frame: str) -> dict | None:
+def find_index_scanner_symbol(
+    symbol_name: str, time_frame: str, purpose: str = "entry"
+) -> dict | None:
     with get_connection() as conn:
         row = conn.execute(
             """
             SELECT * FROM index_scanner_settings
-            WHERE symbol_name = ? COLLATE NOCASE AND time_frame = ?
+            WHERE symbol_name = ? COLLATE NOCASE AND time_frame = ? AND purpose = ?
             """,
-            (symbol_name, time_frame),
+            (symbol_name, time_frame, purpose),
         ).fetchone()
     return index_scanner_row_to_dict(row) if row else None
 
 
 def create_index_scanner_symbol(
-    symbol_name: str, display_name: str, time_frame: str
+    symbol_name: str, display_name: str, time_frame: str, purpose: str = "entry"
 ) -> dict:
     with get_connection() as conn:
         cur = conn.execute(
             """
-            INSERT INTO index_scanner_settings (symbol_name, display_name, time_frame)
-            VALUES (?, ?, ?)
+            INSERT INTO index_scanner_settings
+                (symbol_name, display_name, time_frame, purpose)
+            VALUES (?, ?, ?, ?)
             """,
-            (symbol_name, display_name, time_frame),
+            (symbol_name, display_name, time_frame, purpose),
         )
         conn.commit()
         index_id = cur.lastrowid
@@ -541,6 +547,10 @@ def get_trades_summary(
     }
 
 
+# Two trades at most: the second one uses money a partly filled entry left free.
+MAX_OPEN_TRADES = 2
+
+
 def create_trade(
     symbol_name: str,
     side: str,
@@ -551,7 +561,9 @@ def create_trade(
     target: float | None,
     entry_time: str | None = None,
     details: dict | None = None,
+    max_open: int = 1,
 ) -> dict | None:
+    """None when max_open trades are open today, or one in this symbol already is."""
     if entry_time is None:
         with get_connection() as conn:
             entry_time = conn.execute(
@@ -561,16 +573,17 @@ def create_trade(
     details_json = json.dumps(details) if details else None
 
     with get_connection() as conn:
-        open_row = conn.execute(
-            """
-            SELECT id FROM trades
-            WHERE exit_time IS NULL
-              AND date(entry_time) = date(?)
-            LIMIT 1
-            """,
-            (market_tz.today_key_ist(),),
-        ).fetchone()
-        if open_row:
+        open_names = [
+            r["symbol_name"].upper()
+            for r in conn.execute(
+                """
+                SELECT symbol_name FROM trades
+                WHERE exit_time IS NULL AND date(entry_time) = date(?)
+                """,
+                (market_tz.today_key_ist(),),
+            ).fetchall()
+        ]
+        if len(open_names) >= max_open or symbol_name.strip().upper() in open_names:
             return None
 
         cur = conn.execute(
@@ -713,6 +726,7 @@ def update_trade_levels(
     target: float,
     entry_price: float | None = None,
     entry_status: str | None = None,
+    quantity: int | None = None,
 ) -> dict | None:
     """Re-align SL/target (and entry) once the broker reports the real fill price."""
     with get_connection() as conn:
@@ -724,6 +738,9 @@ def update_trade_levels(
         if entry_status is not None:
             assignments.append("entry_status = ?")
             params.append(entry_status.upper())
+        if quantity is not None:
+            assignments.append("quantity = ?")
+            params.append(quantity)
         params.extend([trade_id])
         conn.execute(
             f"""
@@ -810,7 +827,9 @@ def delete_trades(
     date_to: str | None = None,
     today_only: bool = False,
 ) -> int:
+    """Never deletes an open trade: its record is what gets the shares closed."""
     where, params = _trade_filter_clauses(symbol, date_from, date_to, today_only)
+    where += (" AND " if where else " WHERE ") + "exit_time IS NOT NULL"
     with get_connection() as conn:
         cur = conn.execute(f"DELETE FROM trades{where}", params)
         conn.commit()
@@ -1005,8 +1024,25 @@ def has_symbol_traded_today(symbol_name: str) -> bool:
     return row is not None
 
 
+def last_index_exit_at() -> str | None:
+    """IST time of today's latest exit made by the index exit filter."""
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT * FROM trades
+            WHERE exit_reason = 'INDEX_EXIT' AND date(entry_time) = date(?)
+            ORDER BY exit_time DESC, id DESC LIMIT 1
+            """,
+            (market_tz.today_key_ist(),),
+        ).fetchone()
+    if not row:
+        return None
+    trade = trade_row_to_dict(row)
+    return trade.get("index_exit_at") or trade["exit_time"]
+
+
 def get_open_trade() -> dict | None:
-    """Today's single open trade (filled or paper), oldest first."""
+    """Today's oldest open trade."""
     today = market_tz.today_key_ist()
     with get_connection() as conn:
         row = conn.execute(
@@ -1091,7 +1127,7 @@ def square_off_todays_open_trades(exit_reason: str = "EOD") -> list[int]:
 
 
 def can_take_more_trades() -> bool:
-    if has_open_trade():
+    if len(list_open_trades_today()) >= MAX_OPEN_TRADES:
         return False
     settings = get_strategy_settings()
     return count_trades_today() < settings["max_trades"]

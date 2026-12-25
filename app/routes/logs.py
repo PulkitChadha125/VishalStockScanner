@@ -1,6 +1,6 @@
 from flask import Blueprint, jsonify, request
 
-from app import market_tz, repository, trade_detail
+from app import market_tz, order_manager, repository, trade_detail
 
 logs_bp = Blueprint("logs", __name__)
 
@@ -49,11 +49,25 @@ def get_order_trade(trade_id: int):
     trade = repository.get_trade(trade_id)
     if not trade:
         return jsonify({"error": "Trade not found."}), 404
-    return jsonify(trade_detail.enrich_trade_for_display(trade))
+    return jsonify(
+        {
+            **trade_detail.enrich_trade_for_display(trade),
+            "broker_orders": order_manager.for_trade(trade_id),
+        }
+    )
+
+
+@logs_bp.route("/broker-orders", methods=["GET"])
+def list_broker_orders():
+    """Every order sent today with its key, FYERS status and filled quantity."""
+    return jsonify(order_manager.list_today())
 
 
 @logs_bp.route("/orders/<int:trade_id>", methods=["DELETE"])
 def delete_order_trade(trade_id: int):
+    trade = repository.get_trade(trade_id)
+    if trade and trade["is_open"]:
+        return jsonify({"error": "This trade is still open. Close it first."}), 400
     if not repository.delete_trade(trade_id):
         return jsonify({"error": "Trade not found."}), 404
     return jsonify({"ok": True, "id": trade_id})
@@ -86,7 +100,7 @@ def delete_order_trades_bulk():
 @logs_bp.route("/orders", methods=["POST"])
 def create_order_log():
     """Record an order placed by the strategy or application."""
-    if not repository.can_take_more_trades():
+    if repository.has_open_trade() or not repository.can_take_more_trades():
         settings = repository.get_strategy_settings()
         taken = repository.count_trades_today()
         return jsonify(
