@@ -179,26 +179,22 @@ class FakeBroker:
             "response": {"s": "ok", "code": 1101, "id": order_id},
         }
 
-    def place_sl_limit_order(
-        self, symbol_name, side, quantity, trigger_price, limit_price,
-        order_tag="stoploss",
+    def place_sl_market_order(
+        self, symbol_name, side, quantity, trigger_price, order_tag="stoploss",
     ) -> dict:
         if self.reject_sl:
             return {
-                "request": {"type": 4, "side": side, "stopPrice": trigger_price},
+                "request": {"type": 3, "side": side, "stopPrice": trigger_price},
                 "response": {"s": "error", "code": -99, "message": "insufficient margin"},
             }
         order_id = self._next_id("S")
         self._record(
-            order_id, "SL-L", side, quantity,
-            stop_price=trigger_price, limit_price=limit_price, tag="stoploss",
+            order_id, "SL-M", side, quantity,
+            stop_price=trigger_price, tag="stoploss",
             key=order_tag,
         )
         return {
-            "request": {
-                "type": 4, "side": side,
-                "stopPrice": trigger_price, "limitPrice": limit_price,
-            },
+            "request": {"type": 3, "side": side, "stopPrice": trigger_price},
             "response": {"s": "ok", "code": 1101, "id": order_id},
         }
 
@@ -266,7 +262,7 @@ def install_broker() -> None:
     fyers_service.get_ltp = BROKER.get_ltp
     fyers_service.place_market_order = BROKER.place_market_order
     fyers_service.place_limit_order = BROKER.place_limit_order
-    fyers_service.place_sl_limit_order = BROKER.place_sl_limit_order
+    fyers_service.place_sl_market_order = BROKER.place_sl_market_order
     fyers_service.cancel_order = BROKER.cancel_order
     fyers_service.fetch_order_states = BROKER.fetch_order_states
     fyers_service.fetch_order_book = BROKER.fetch_order_book
@@ -479,7 +475,7 @@ def test_vwap_band_gate_on_tick() -> None:
     check("buy limit price is the live ask", entries[0]["limit_price"], 100.15)
     check("buy limit is a buy", entries[0]["side"], 1)
     check("no market entry on VWAP path", len(BROKER.legs("MARKET")), 0)
-    check("exit legs wait for the fill", len(BROKER.legs("SL-L")), 0)
+    check("exit legs wait for the fill", len(BROKER.legs("SL-M")), 0)
     check("qty sized off the live ask", entries[0]["qty"], int(10_000 * 5 / 100.15))
     trade = repository.get_open_trade()
     check("pending trade occupies the slot", trade["entry_status"], "PENDING")
@@ -490,7 +486,7 @@ def test_vwap_band_gate_on_tick() -> None:
     BROKER.fill(entries[0]["id"], 96.0)
     se._tick()
     check("target placed after fill", len(BROKER.legs("LIMIT", "target")), 1)
-    check("sl placed after fill", len(BROKER.legs("SL-L")), 1)
+    check("sl placed after fill", len(BROKER.legs("SL-M")), 1)
     check("filled trade status", repository.get_open_trade()["entry_status"], "FILLED")
 
     se.square_off_all_open_trades("STOP")
@@ -707,7 +703,7 @@ def test_buy_target_hit(app):
 
     entry = BROKER.legs("LIMIT", "entry")
     target = BROKER.legs("LIMIT", "target")
-    stop = BROKER.legs("SL-L")
+    stop = BROKER.legs("SL-M")
     check("one live-price limit entry sent", len(entry), 1)
     check("entry side buy", entry[0]["side"], 1)
     check("target leg placed", len(target), 1)
@@ -722,7 +718,6 @@ def test_buy_target_hit(app):
     check("target = entry +2%", target[0]["limit_price"], 102.00)
     check("target leg is a sell", target[0]["side"], -1)
     check("sl trigger = entry -2%", stop[0]["stop_price"], 98.00)
-    check("sl limit below trigger", stop[0]["limit_price"], 97.90)
     check("sl leg is a sell", stop[0]["side"], -1)
 
     trade = repository.get_open_trade()
@@ -782,7 +777,7 @@ def test_same_symbol_blocked_other_symbol_allowed():
 
 
 def test_sell_stop_hit():
-    section("SELL entry -> SL-L fills -> target cancelled")
+    section("SELL entry -> SL-M fills -> target cancelled")
     BROKER.reset()
     scanner_bias("SELL")
     disarm("ALPHA", 100.0)
@@ -791,12 +786,11 @@ def test_sell_stop_hit():
     se._tick()
     fill_latest_entry(500.0)
     target = BROKER.legs("LIMIT", "target")[0]
-    stop = BROKER.legs("SL-L")[0]
+    stop = BROKER.legs("SL-M")[0]
     check("short target is a buy", target["side"], 1)
     check("short target = entry -2%", target["limit_price"], 490.00)
     check("short sl is a buy", stop["side"], 1)
     check("short sl trigger = entry +2%", stop["stop_price"], 510.00)
-    check("short sl limit above trigger", stop["limit_price"], 510.55)
 
     trade = repository.get_open_trade()
     BROKER.fill(stop["id"], 510.20)
@@ -822,7 +816,7 @@ def test_rejected_sl_falls_back_to_local():
     fill_latest_entry(200.0)
     trade = repository.get_open_trade()
     check("target leg still placed", len(BROKER.legs("LIMIT", "target")), 1)
-    check("sl leg missing", len(BROKER.legs("SL-L")), 0)
+    check("sl leg missing", len(BROKER.legs("SL-M")), 0)
     check("exit mode hybrid", trade["exit_mode"], "hybrid")
 
     # Price falls through the stop: local monitoring must exit at market
@@ -849,7 +843,7 @@ def test_unconfirmed_cancel_blocks_next_entry():
     fill_latest_entry(300.0)
     trade = repository.get_open_trade()
     target = BROKER.legs("LIMIT", "target")[0]
-    stop = BROKER.legs("SL-L")[0]
+    stop = BROKER.legs("SL-M")[0]
 
     BROKER.cancel_confirms = False
     BROKER.fill(target["id"], 306.10)
@@ -937,10 +931,9 @@ def test_api_surface(app, first_trade):
     check("target order id in detail", detail["target_order_id"] is not None, True)
     check("sl order id in detail", detail["sl_order_id"] is not None, True)
     check("sl trigger in detail", detail["sl_trigger_price"], 98.0)
-    check("sl limit in detail", detail["sl_limit_price"], 97.9)
     check("executed leg in detail", detail["exit_leg"], "TARGET")
     check("target leg request stored", detail["target_leg_request"]["type"], 1)
-    check("sl leg request stored", detail["sl_leg_request"]["type"], 4)
+    check("sl leg request stored", detail["sl_leg_request"]["type"], 3)
 
     order_logs = repository.list_order_logs()
     statuses = {r["status"] for r in order_logs}
@@ -948,7 +941,7 @@ def test_api_surface(app, first_trade):
         check(f"order log has {expected}", expected in statuses, True)
     types = {r["order_type"] for r in order_logs}
     check("order log records LIMIT leg", "LIMIT" in types, True)
-    check("order log records SL-L leg", "SL-L" in types, True)
+    check("order log records SL-M leg", "SL-M" in types, True)
 
 
 # --------------------------------------------------------------------------

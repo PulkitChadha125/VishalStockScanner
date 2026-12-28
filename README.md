@@ -69,7 +69,7 @@ Each second during the trading window, the engine:
 - Depth-based scanner majority gate
 - Exposure-based position sizing
 - Limit entry at the **live ask (BUY) / bid (SELL)** once LTP is inside the VWAP entry pocket
-- Bracket exit orders (target limit / stop-loss SL-L) with OCO cancellation
+- Bracket exit orders (target limit / stop-loss SL-M) with OCO cancellation
 - Auto scheduler (login / start / stop)
 - WebSocket + REST market depth and LTP
 
@@ -85,9 +85,9 @@ Confirmed against the FYERS v3 API (`type`: `1` Limit · `2` Market · `3` SL-M 
 |---------|-----------|---------|
 | Entry | `1` Limit | `limitPrice` = live **ask** on BUY, live **bid** on SELL |
 | Target | `1` Limit | `limitPrice` = target price |
-| Stop loss | `4` SL-L | `stopPrice` = stop price, `limitPrice` = stop ± buffer |
+| Stop loss | `3` SL-M | `stopPrice` = stop price, `limitPrice` = 0 |
 
-The target **cannot** be a stop order: FYERS requires a sell trigger to sit **below** LTP and a buy trigger **above** it, so a sell trigger at the profit target is rejected. SL-L direction rules are enforced by the engine — sell legs use `limitPrice ≤ stopPrice`, buy legs use `limitPrice ≥ stopPrice`. All prices are rounded to the ₹0.05 tick.
+The target **cannot** be a stop order: FYERS requires a sell trigger to sit **below** LTP and a buy trigger **above** it, so a sell trigger at the profit target is rejected. If price stays past the stop for 3 seconds and the stop order has not filled, the engine cancels it and exits at market. All prices are rounded to the ₹0.05 tick.
 
 ### Worked example (BUY at 100, SL 2%, target 2%)
 
@@ -95,11 +95,11 @@ The target **cannot** be a stop order: FYERS requires a sell trigger to sit **be
 |------|-----------|
 | 1. Entry | BUY **limit** at the live ask (the price sellers are offering right now) |
 | 2. Target leg | SELL **limit** @ **102.00** |
-| 3. Stop leg | SELL **SL-L**, trigger **98.00**, limit **97.90** |
+| 3. Stop leg | SELL **SL-M**, trigger **98.00** |
 | 4. One fills | Say target trades at 102.05 → the SL order is cancelled |
 | 5. Position released | Trade closed at the real traded price; only now can the next entry happen |
 
-For a SELL entry the legs mirror: BUY limit at the target below entry, BUY SL-L with trigger above entry and `limitPrice` above the trigger.
+For a SELL entry the legs mirror: BUY limit at the target below entry, BUY SL-M with trigger above entry.
 
 ### VWAP pocket is the gate; the limit uses the live price
 
@@ -549,7 +549,7 @@ SQLite file: `data/symbols.db`
 | `entry_order_id`, `entry_fill_price`, `entry_limit_price`, `entry_order_type` | Broker id, real fill, limit price, and MARKET vs LIMIT |
 | `exit_mode` | `broker` / `hybrid` / `local` |
 | `target_order_id`, `sl_order_id` | Live exit leg ids |
-| `sl_trigger_price`, `sl_limit_price` | SL-L trigger and its limit |
+| `sl_trigger_price` | Stop loss trigger (`sl_limit_price` exists only on trades before 28 Dec 2026) |
 | `target_leg_request/response`, `sl_leg_request/response` | Raw FYERS payloads |
 | `exit_leg`, `exit_leg_state`, `exit_leg_cancels`, `exit_via` | Which leg executed, its orderbook row, cancellation results |
 | `available_balance`, `leverage_multiplier`, `exposure`, `share_value`, `order_value` | Position sizing audit |
@@ -575,8 +575,8 @@ fyers_service.place_market_order("ACC", 1, 10)
 # Target leg
 fyers_service.place_limit_order("ACC", -1, 10, 1275.0)
 
-# Stop leg (trigger + limit, tick-rounded)
-fyers_service.place_sl_limit_order("ACC", -1, 10, 1225.0, 1223.75)
+# Stop leg (trigger only, tick-rounded)
+fyers_service.place_sl_market_order("ACC", -1, 10, 1225.0)
 
 # Cancel and inspect
 fyers_service.cancel_order("25090200123456")
@@ -609,7 +609,7 @@ Each second while scanning:
 ```
 [SCANNER 10:15:01] buy=12 sell=8 none=0 missing=0 total=20 majority_need=11 bias=BUY -> only BUY entries
 [DEPTH 10:15:01] ACC ws age=0.3s bid_p=1250.00 ask_p=1250.05 book_buy=30000 book_sell=12000 ... signal=BUY vwap=1250.10 ltp=1220.00 band=1187.6-1225.1 range=2-5% prev_close=1210.00 band_ok=True
-[EXIT LEGS] ACC entry=1250.00 target=1275.00(PLACED) sl_trigger=1225.00 sl_limit=1223.75(PLACED) mode=broker
+[EXIT LEGS] ACC entry=1250.00 target=1275.00(PLACED) sl_trigger=1225.00(PLACED) mode=broker
 [EXIT LEGS] ACC cancel SL leg 25090200123456: ok after 1 attempt(s)
 [TRADE] ACC BUY entry=... @ 1250.00 exit=... @ 1275.20 reason=TARGET pnl=252.00 (entry=FILLED, exit=FILLED)
 ```
@@ -620,7 +620,7 @@ Scanner bias is recomputed **every tick** — not once at open.
 
 - `app/config.py` — `DATABASE_PATH`, `SCANNER_CSV_PATH`
 - `SECRET_KEY` — environment variable for production
-- `app/strategy_engine.py` — `SL_LIMIT_BUFFER_PCT` (SL-L limit offset, default 0.10%), `LEG_CANCEL_ATTEMPTS`, `LEG_POLL_MAX_ERRORS`
+- `app/strategy_engine.py` — `SL_BACKUP_SEC` (wait before exiting past an unfilled stop, default 3 s), `LEG_CANCEL_ATTEMPTS`, `LEG_POLL_MAX_ERRORS`
 
 ---
 
@@ -724,7 +724,7 @@ If the balance cannot fund a single share (or is unavailable), the engine still 
 
 ### Step 7 — Bracket exits
 
-- Place the **target limit** and **stop-loss SL-L** orders, both full quantity, both opposite to the entry.
+- Place the **target limit** and **stop-loss SL-M** orders, both full quantity, both opposite to the entry.
 - Poll both order ids every tick; when one fills, cancel the other and confirm the cancellation.
 - Close the trade at the leg's real traded price with reason `TARGET` or `SL`.
 - The position is only released — and the next entry only allowed — once that cleanup is confirmed.
@@ -739,7 +739,7 @@ See [Order flow](#order-flow-entry-and-exits) for the fallback behavior when a l
 | **One trade per symbol / day** | After a counted trade exits, that same symbol cannot be entered again until the next IST day |
 | **Max trades / day** | Stop new entries when the daily cap is reached (resets next IST day) |
 | **Trading window** | No entries outside start–stop times |
-| **Stop loss** | Broker SL-L leg; locally monitored (`LTP ≤ SL` for BUY, `LTP ≥ SL` for SELL) if the leg is not live |
+| **Stop loss** | Broker SL-M leg, with a market exit if it is unfilled 3 s after price passes it; locally monitored (`LTP ≤ SL` for BUY, `LTP ≥ SL` for SELL) if the leg is not live |
 | **Target** | Broker limit leg; locally monitored (`LTP ≥ target` for BUY, `LTP ≤ target` for SELL) if the leg is not live |
 | **EOD** | Legs cancelled and open positions squared off at stop time |
 

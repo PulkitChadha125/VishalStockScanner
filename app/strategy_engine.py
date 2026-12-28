@@ -47,10 +47,11 @@ _pending_leg_cancels: list[dict] = []
 FALLBACK_ENTRY_QTY = 1
 
 # Exits are parked in the market right after entry: target = plain limit order (type 1),
-# stop loss = SL-L (type 4, trigger + limit). Fyers rejects a sell trigger above LTP,
+# stop loss = SL-M (type 3, trigger only). Fyers rejects a sell trigger above LTP,
 # which is why the target cannot be an SL order.
-# The SL-L limit price sits this far beyond the trigger so a fast move still fills.
-SL_LIMIT_BUFFER_PCT = 0.10
+# Fyers caps the price of a triggered SL-M (Market Price Protection), so it can stay
+# unfilled in a fast move. Price past the stop this long with shares unsold: we exit.
+SL_BACKUP_SEC = 3.0
 # Consecutive orderbook poll failures tolerated before falling back to local monitoring.
 LEG_POLL_MAX_ERRORS = 10
 # Polls in a row a leg may be absent from the orderbook before it counts as gone.
@@ -199,7 +200,6 @@ class OpenPosition:
     target_order_id: str | None = None
     sl_order_id: str | None = None
     sl_trigger_price: float | None = None
-    sl_limit_price: float | None = None
     exit_mode: str = "local"  # local | broker | hybrid
     leg_poll_errors: int = 0
     entry_order_id: str | None = None
@@ -217,6 +217,8 @@ class OpenPosition:
     leg_missing: int = 0
     last_partial_leg_qty: float = 0.0
     leg_partial_since: float | None = None
+    # Since when the live price has been past the stop loss without a break.
+    past_stop_since: float | None = None
     # IST fill time; the index exit only counts candles that close after it.
     filled_at: str | None = None
     ordered_quantity: int = 0
@@ -383,7 +385,6 @@ def _position_from_trade(trade: dict) -> OpenPosition:
         target_order_id=target_id,
         sl_order_id=sl_id,
         sl_trigger_price=trade.get("sl_trigger_price"),
-        sl_limit_price=trade.get("sl_limit_price"),
         exit_mode=trade.get("exit_mode") or "local",
         entry_order_id=trade.get("entry_order_id"),
         entry_limit_price=trade.get("entry_limit_price"),
@@ -967,21 +968,13 @@ def _enter_trade(
     )
 
 
-def _sl_limit_price(trigger: float, exit_side: int) -> float:
-    """Sell SL-L needs limit <= trigger; buy SL-L needs limit >= trigger."""
-    buffer = max(trigger * SL_LIMIT_BUFFER_PCT / 100, fyers_service.TICK_SIZE)
-    if exit_side == -1:
-        return fyers_service.round_to_tick(trigger - buffer, "down")
-    return fyers_service.round_to_tick(trigger + buffer, "up")
-
-
 def _place_exit_legs(
     pos: OpenPosition, entry_order_id: str | None, entry_state: dict | None = None
 ) -> None:
     """
     Park both exits in the market immediately after a filled entry:
-      long  -> target = SELL LIMIT above entry, SL = SELL SL-L below entry
-      short -> target = BUY LIMIT below entry, SL = BUY SL-L above entry
+      long  -> target = SELL LIMIT above entry, SL = SELL SL-M below entry
+      short -> target = BUY LIMIT below entry, SL = BUY SL-M above entry
     Whichever fills first cancels the other (see _monitor_exit_legs).
     """
     if not fyers_service.is_connected():
@@ -1001,19 +994,17 @@ def _place_exit_legs(
     )
     sl_price = fyers_service.round_to_tick(sl_price)
     tgt_price = fyers_service.round_to_tick(tgt_price)
-    sl_limit = _sl_limit_price(sl_price, exit_side)
 
     pos.entry_price = fill_price
     pos.stop_loss_price = sl_price
     pos.target_price = tgt_price
     pos.sl_trigger_price = sl_price
-    pos.sl_limit_price = sl_limit
     repository.update_trade_levels(pos.trade_id, sl_price, tgt_price, fill_price)
 
     # Stop loss first: if anything interrupts us, the protective order is the one in.
     sl_meta = order_manager.submit(
         pos.trade_id, "SL", pos.symbol_name, exit_side, pos.quantity,
-        limit_price=sl_limit, trigger_price=sl_price,
+        trigger_price=sl_price,
     )
     sl_resp = sl_meta.get("response")
     pos.sl_order_id = _live_order_id(sl_meta)
@@ -1041,11 +1032,11 @@ def _place_exit_legs(
         pos.symbol_name,
         exit_label,
         f"SL_{sl_status}",
-        sl_limit,
+        sl_price,
         pos.quantity,
         stop_loss=sl_price,
         target=tgt_price,
-        order_type="SL-L",
+        order_type="SL-M",
     )
 
     if pos.target_order_id and pos.sl_order_id:
@@ -1065,7 +1056,6 @@ def _place_exit_legs(
             "target_order_id": pos.target_order_id,
             "sl_order_id": pos.sl_order_id,
             "sl_trigger_price": sl_price,
-            "sl_limit_price": sl_limit,
             "target_leg_request": target_meta.get("request"),
             "target_leg_response": target_resp,
             "sl_leg_request": sl_meta.get("request"),
@@ -1076,7 +1066,7 @@ def _place_exit_legs(
     _log_app(
         f"Exit legs {pos.exit_mode} for {pos.symbol_name}: "
         f"target {exit_label} LIMIT @ {tgt_price:.2f} ({target_status}), "
-        f"SL {exit_label} SL-L trigger {sl_price:.2f} limit {sl_limit:.2f} ({sl_status})",
+        f"SL {exit_label} SL-M trigger {sl_price:.2f} ({sl_status})",
         {
             "trade_id": pos.trade_id,
             "entry_fill_price": fill_price,
@@ -1089,7 +1079,7 @@ def _place_exit_legs(
     print(
         f"[EXIT LEGS] {pos.symbol_name} entry={fill_price:.2f} "
         f"target={tgt_price:.2f}({target_status}) "
-        f"sl_trigger={sl_price:.2f} sl_limit={sl_limit:.2f}({sl_status}) "
+        f"sl_trigger={sl_price:.2f}({sl_status}) "
         f"mode={pos.exit_mode}",
         flush=True,
     )
@@ -1608,7 +1598,7 @@ def _close_position_from_leg(
         pos.quantity,
         stop_loss=pos.stop_loss_price,
         target=pos.target_price,
-        order_type="LIMIT" if reason == "TARGET" else "SL-L",
+        order_type="LIMIT" if reason == "TARGET" else "SL-M",
     )
 
     trade = repository.close_trade(
@@ -1967,7 +1957,7 @@ def _restore_stop_loss(pos: OpenPosition, quantity: int) -> None:
     trigger = fyers_service.round_to_tick(pos.stop_loss_price)
     order = order_manager.submit(
         pos.trade_id, "SL", pos.symbol_name, exit_side, quantity,
-        limit_price=_sl_limit_price(trigger, exit_side), trigger_price=trigger,
+        trigger_price=trigger,
     )
     pos.sl_order_id = _live_order_id(order)
     _log_app(
@@ -2426,7 +2416,7 @@ def _monitor_position(pos: OpenPosition, states: dict | None = None) -> None:
         legs = _monitor_exit_legs(pos, states)
         if legs == "closed":
             return
-        reason = None if legs == "covered" else _local_exit_reason(pos)
+        reason = _stuck_stop_reason(pos) if legs == "covered" else _local_exit_reason(pos)
     else:
         reason = _local_exit_reason(pos)
     if reason:
@@ -2445,6 +2435,32 @@ def _local_exit_reason(pos: OpenPosition) -> str | None:
     if (ltp - pos.target_price) * pos.side >= 0:
         return "TARGET"
     return None
+
+
+def _stuck_stop_reason(pos: OpenPosition) -> str | None:
+    """
+    Backup for a stop loss at the broker that has not sold: "SL" once the live price
+    has stayed past the stop for SL_BACKUP_SEC. Call after the legs were read.
+    """
+    ltp = _resolve_exit_price(pos.symbol_name, pos.side, pos.entry_price)
+    if ltp is None:
+        return None
+    if (ltp - pos.stop_loss_price) * pos.side > 0:
+        pos.past_stop_since = None
+        return None
+    now = time.monotonic()
+    if pos.past_stop_since is None:
+        pos.past_stop_since = now
+    if now - pos.past_stop_since < SL_BACKUP_SEC:
+        return None
+    if pos.leg_poll_errors or pos.leg_missing:
+        return None  # the stop may have sold already; wait until Fyers can be read
+    _log_app(
+        f"STOP LOSS NOT FILLED on {pos.symbol_name}: price {ltp:.2f} is past "
+        f"{pos.stop_loss_price:.2f} — cancelling it and exiting at market",
+        {"trade_id": pos.trade_id, "sl_order_id": pos.sl_order_id, "ltp": ltp},
+    )
+    return "SL"
 
 
 def _check_index_exit(pos: OpenPosition) -> None:

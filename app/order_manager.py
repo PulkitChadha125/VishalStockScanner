@@ -317,7 +317,7 @@ def submit(
     if previous and (previous["status"] in ACTIVE or purpose == "ENTRY"):
         return {**previous, "request": None, "response": None, "duplicate": True}
 
-    order_type = "SL-L" if trigger_price else "LIMIT" if limit_price else "MARKET"
+    order_type = "SL-M" if trigger_price else "LIMIT" if limit_price else "MARKET"
     key = (
         f"{market_tz.now_ist():%y%m%d}T{trade_id}{purpose}"
         f"{attempts(trade_id, purpose) + 1}"
@@ -344,9 +344,9 @@ def submit(
 
     _sent_at[key] = time.monotonic()
     try:
-        if order_type == "SL-L":
-            meta = fyers_service.place_sl_limit_order(
-                symbol, side, quantity, trigger_price, limit_price, order_tag=key
+        if order_type == "SL-M":
+            meta = fyers_service.place_sl_market_order(
+                symbol, side, quantity, trigger_price, order_tag=key
             )
         elif order_type == "LIMIT":
             meta = fyers_service.place_limit_order(

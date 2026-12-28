@@ -293,7 +293,8 @@ function fillExitLegs(trade) {
   detailSlOrderId.textContent = trade.sl_order_id || "—";
   detailSlPrices.textContent =
     trade.sl_trigger_price != null
-      ? `${formatNum(trade.sl_trigger_price)} / ${formatNum(trade.sl_limit_price)}`
+      ? formatNum(trade.sl_trigger_price) +
+        (trade.sl_limit_price != null ? ` / limit ${formatNum(trade.sl_limit_price)}` : "")
       : "—";
   detailEntryFill.textContent = formatNum(trade.entry_fill_price);
 

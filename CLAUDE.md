@@ -30,6 +30,8 @@ handles **real money**: an untested change to entry, exit or order code is not a
 3. **Partly filled entry:** chase the rest for 3 s (2 price changes at most, 0.10 % cap),
    cancel it, then protect exactly what was filled.
 4. Exits, whichever comes first: target, stop loss, **index exit filter**, stop time, Stop.
+   The stop loss is a stop-market order (FYERS type 3); if price stays past it for 3 s with
+   shares unsold, the app cancels it and exits at market until confirmed.
 5. **Index filters** use only the last fully closed candle, all indexes must agree, and the
    entry and exit lists have their own indexes and timeframes.
 6. After an index exit: no entry until an entry index closes a new candle, and never an
@@ -71,6 +73,8 @@ from `STRATEGY.md`, `STRATEGY.md` is right.
 
 | Decision | Why |
 |---|---|
+| Stop loss is type 3 plus a 3 s backup | A stop-limit stayed unfilled when price jumped. FYERS price-protects type 3 as well, so it can also stay unfilled |
+| Backup waits while the orderbook is unreadable | The stop may already have sold; selling again would open a reverse position |
 | Orders over REST, not WebSocket | FYERS documents no WebSocket order placement |
 | REST orderbook is the truth | WebSocket messages can be missed |
 | REST price calls only when the live feed is quiet | Standard plan data limits: 5/s, 50/min, 5,000/day |
@@ -93,29 +97,26 @@ from `STRATEGY.md`, `STRATEGY.md` is right.
   5. Bugs found by testing and fixed: yesterday's cleanup orders could be sent the next day;
      a partly filled stop loss followed by the target could sell shares twice.
   6. New tests, including a simulated market.
+- **28 Dec 2026:** stop loss changed from stop-limit (type 4) to stop-market (type 3), with
+  the 3-second backup exit.
 
 ## Still open
 
-- **Nothing from 25 Dec 2026 has run against live FYERS.** First run: very small quantity,
+- **Nothing from 25 Dec 2026 or later has run against live FYERS.** First run: very small quantity,
   watching the FYERS terminal.
-- **Waiting for the client's decision: do not change the stop loss until the owner says so.**
-  Today it is a stop-limit (SL-L) that our code sends right after the fill, with the limit
-  0.10 % past the trigger. If price jumps past the limit it stays unfilled, and the app sends
-  nothing else until the price returns, the index exit fires, or stop time. In the 60-day
-  simulation 13 of 334 trades were still open past their stop at stop time (it uses sudden
-  3 % jumps, so real markets should show fewer). Proposed:
-  1. send a stop loss *market* order (FYERS type 3, which has Market Price Protection);
-  2. as a backup, if price is past the stop for 3 s and shares are unsold, cancel, sell at
-     market and retry until confirmed.
+- **Stop loss change of 28 Dec 2026 is untested live.** On the first run check that FYERS
+  accepts the type 3 order, and what the orderbook shows once it triggers. FYERS publishes no
+  protection percentage for NSE cash stocks.
 - Confirm that FYERS accepts orders from this API app. The local log shows five refusals
   between 2 and 18 June 2026: "Algo orders are not allowed from this app". None since.
 - An entry rejected by FYERS does not lock the stock, so it can be tried again every tick.
+  The owner chose on 28 Dec 2026 to leave this as it is.
 - With VWAP off, an entry that never fills has no time limit.
 - Check in market hours whether the WebSocket sends full buy/sell totals.
 
 ## Testing
 
-Last full run, 25 Dec 2026: all suites passed (542 checks, 60 simulated days, 400 trade
+Last full run, 28 Dec 2026: all suites passed (561 checks, 120 simulated days, 400 trade
 cycles and the web load test, no memory leak).
 
 All offline: fake broker, temporary database, no FYERS calls. Run everything after any

@@ -97,11 +97,11 @@ class Broker(T.FakeBroker):
             meta["response"] = {"s": "error", "no_reply": True}
         return meta
 
-    def place_sl_limit_order(self, symbol_name, side, quantity, trigger_price,
-                             limit_price, order_tag=""):
+    def place_sl_market_order(self, symbol_name, side, quantity, trigger_price,
+                              order_tag=""):
         self._sym = symbol_name.upper()
-        return super().place_sl_limit_order(
-            symbol_name, side, quantity, trigger_price, limit_price, order_tag)
+        return super().place_sl_market_order(
+            symbol_name, side, quantity, trigger_price, order_tag)
 
     def cancel_order(self, order_id):
         self.cancelled.append(order_id)
@@ -424,6 +424,119 @@ def test_partial_leg_never_oversells():
               (t["exit_reason"], held(), live("S") + live("T")), (label, 0, []))
 
 
+def past_stop(side="BUY", ltp=None) -> tuple[int, int]:
+    """Filled trade whose stop loss sits unfilled while price is past it."""
+    fresh()
+    tid = enter_filled(side)
+    T.set_depth("ALPHA", 100, 100, ltp or (95.0 if side == "BUY" else 105.0))
+    return tid, held()
+
+
+def test_stuck_stop_is_backed_up():
+    wait = se.SL_BACKUP_SEC
+    try:
+        for side in ("BUY", "SELL"):
+            section(f"{side}: price jumps past an unfilled stop loss -> sold at market after 3 s")
+            tid, qty = past_stop(side)
+            ticks(3)
+            check("still waiting inside 3 s", (held(), len(B.legs("MARKET"))), (qty, 0))
+            se._positions[tid].past_stop_since -= wait
+            ticks()
+            t = repo.get_trade(tid)
+            check("closed as SL, flat, nothing live",
+                  (t["exit_reason"], held(), live("S") + live("T")), ("SL", 0, []))
+            check("one market order for all shares", [o["qty"] for o in B.legs("MARKET")], [abs(qty)])
+
+        section("Price exactly at the stop counts as past it")
+        tid, _ = past_stop(ltp=98.0)
+        ticks()
+        check("timer running", se._positions[tid].past_stop_since is not None, True)
+
+        section("Price comes back inside 3 s -> timer starts again, trade kept")
+        tid, qty = past_stop()
+        ticks()
+        se._positions[tid].past_stop_since -= wait - 0.5
+        T.set_depth("ALPHA", 100, 100, 99.0)
+        ticks()
+        check("timer cleared", se._positions[tid].past_stop_since, None)
+        T.set_depth("ALPHA", 100, 100, 95.0)
+        ticks()
+        check("bracket untouched", (held(), len(live("S") + live("T"))), (qty, 2))
+
+        section("Stop loss fills normally inside 3 s -> no extra order")
+        tid, _ = past_stop()
+        ticks()
+        B.fill(live("S")[0]["id"], 95.0)
+        ticks()
+        t = repo.get_trade(tid)
+        check("closed by the stop order", (t["exit_reason"], t["exit_price"]), ("SL", 95.0))
+        check("no market order, flat", (len(B.legs("MARKET")), held()), (0, 0))
+
+        se.SL_BACKUP_SEC = 0.0
+        section("Orderbook unreadable -> the stop may have sold, so nothing is sent")
+        tid, qty = past_stop()
+        B.book_down = True
+        ticks(3)
+        check("no cancel, no market order", (B.cancelled, B.legs("MARKET")), ([], []))
+        B.fill(live("S")[0]["id"], 95.0)
+        B.book_down = False
+        ticks()
+        check("closed by the stop, sold once",
+              (repo.get_trade(tid)["exit_reason"], held(), B.legs("MARKET")), ("SL", 0, []))
+
+        section("Stop loss sells while the backup is cancelling it -> sold once")
+        tid, qty = past_stop()
+        stop, cancel = live("S")[0]["id"], B.cancel_order
+        def sells_first(order_id):
+            if order_id == stop and B.book[stop]["status"] == S.ORDER_STATUS_PENDING:
+                B.fill(stop, 95.0)
+            return cancel(order_id)
+        fs.cancel_order = sells_first
+        ticks()
+        check("closed, flat, no market order",
+              (repo.get_trade(tid)["is_open"], held(), B.legs("MARKET")), (False, 0, []))
+
+        section("Stop loss sold 100 before the backup -> only the rest is sold")
+        tid, qty = past_stop()
+        B.trade(live("S")[0]["id"], 100, 97.0)
+        ticks()
+        check("rest only", [o["qty"] for o in B.legs("MARKET")], [qty - 100])
+        check("flat", held(), 0)
+
+        section("Backup exit rejected -> stays open, retried until confirmed")
+        tid, qty = past_stop()
+        B.market_mode = "reject"
+        ticks()
+        check("open, alert shown", (held(), any("EXIT NOT CONFIRMED" in a for a in se.get_alerts())),
+              (qty, True))
+        ticks(4)
+        B.market_mode = "fill"
+        ticks()
+        t = repo.get_trade(tid)
+        check("closed and flat", (t["exit_reason"], held(), live("S") + live("T")), ("SL", 0, []))
+
+        section("Backup market order rests unfilled -> cancelled and sent again")
+        tid, qty = past_stop()
+        B.market_mode = "rest"
+        ticks()
+        check("one order out, not doubled", len(B.legs("MARKET")), 1)
+        stuck, se.EXIT_STUCK_SEC = se.EXIT_STUCK_SEC, -1.0
+        ticks()
+        se.EXIT_STUCK_SEC = stuck
+        B.market_mode = "fill"
+        ticks(2)
+        check("closed, flat, one resend",
+              (repo.get_trade(tid)["is_open"], held(), len(B.legs("MARKET"))), (False, 0, 2))
+
+        section("Restart with price already past the stop -> still backed up")
+        tid, _ = past_stop()
+        restart()
+        ticks()
+        check("closed and flat", (repo.get_trade(tid)["exit_reason"], held()), ("SL", 0))
+    finally:
+        se.SL_BACKUP_SEC = wait
+
+
 def test_both_legs_fill():
     section("Both legs execute and the flatten is rejected at first -> ends flat")
     fresh()
@@ -646,6 +759,11 @@ def test_real_adapter():
         check("real rejection is a rejection", om._no_reply(meta["response"]), False)
 
         reply["body"] = {"s": "ok", "id": "1"}
+        REAL["place_sl_market_order"]("ACC", -1, 5, 98.02, "261225T1SL1")
+        sent = json.loads(calls[-1][2])
+        check("stop loss is type 3, trigger only",
+              (sent["type"], sent["side"], sent["stopPrice"], sent["limitPrice"], sent["orderTag"]),
+              (3, -1, 98.0, 0, "261225T1SL1"))
         fyi.modify_order_price_with_meta("1", 100.1)
         check("modify is PATCH", calls[-1][0], "PATCH")
         check("modify sends price only", json.loads(calls[-1][2]),
@@ -685,7 +803,8 @@ def test_real_adapter():
     check("order update wakes the engine", ows.activity.is_set(), True)
 
 
-REAL = {n: getattr(fs, n) for n in ("fetch_order_book", "fetch_net_position", "fetch_balance")}
+REAL = {n: getattr(fs, n) for n in ("fetch_order_book", "fetch_net_position", "fetch_balance",
+                                      "place_sl_market_order")}
 
 
 def main() -> int:

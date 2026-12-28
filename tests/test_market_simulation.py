@@ -43,6 +43,8 @@ se.EXIT_CONFIRM_DELAY_SEC = se.LEG_CANCEL_RETRY_DELAY_SEC = 0.001
 se.FLAT_CONFIRM_DELAY_SEC = om.LOOKUP_DELAY_SEC = 0.001
 se.LEG_PARTIAL_WAIT_SEC = 0.0
 se.FUNDS_SETTLE_SEC = se.BALANCE_REFRESH_SEC = 0.0
+se.SL_BACKUP_SEC = 0.0
+PROTECTION = 0.01  # a triggered stop loss will not trade further than this past its trigger
 
 
 class Market(R.Broker):
@@ -98,10 +100,10 @@ class Market(R.Broker):
         self.match(self.book[meta["response"]["id"]])
         return LOST if self.bad(0.04, "limit reply lost") else meta
 
-    def place_sl_limit_order(self, *args, **kw):
+    def place_sl_market_order(self, *args, **kw):
         if self.bad(0.05, "stop loss rejected"):
             return REJECTED
-        meta = super().place_sl_limit_order(*args, **kw)
+        meta = super().place_sl_market_order(*args, **kw)
         return LOST if self.bad(0.04, "stop loss reply lost") else meta
 
     def place_market_order(self, symbol_name, side, quantity=1, order_tag=""):
@@ -137,9 +139,11 @@ class Market(R.Broker):
         if o["status"] != S.ORDER_STATUS_PENDING or o["remaining_qty"] <= 0:
             return
         ltp, side = self.price(o["symbol"]), o["side"]
-        if o["order_type"] == "SL-L":
+        if o["order_type"] == "SL-M" and not o["limit_price"]:
             if (ltp - o["stop_price"]) * side < 0:
                 return
+            # Triggered: FYERS turns it into a limit order at a protected price.
+            o["limit_price"] = round(o["stop_price"] * (1 + PROTECTION * side), 2)
         touch = ltp + 0.05 * side
         if (o["limit_price"] - touch) * side < -1e-9:
             return
@@ -208,7 +212,7 @@ def day(seed: int) -> dict:
             if B.down or se._has_unsettled_orders():
                 continue
             sls = [b for b in B.book.values() if b["symbol"] == pos.symbol_name
-                   and b["order_type"] == "SL-L" and b["status"] == S.ORDER_STATUS_PENDING]
+                   and b["order_type"] == "SL-M" and b["status"] == S.ORDER_STATUS_PENDING]
             shares = abs(int(B.shares.get(pos.symbol_name, 0)))
             if pos.exit_mode == "broker" and (
                 len(sls) != 1 or sls[0]["remaining_qty"] < shares
@@ -221,6 +225,7 @@ def day(seed: int) -> dict:
                     problems.append(f"tick {step}: {qty} {sym} held with no open trade")
 
     stats = collections.Counter()
+    late = collections.Counter()
     quote()
     for step in range(TICKS):
         T.INDEX_NOW = T.ist(10, 0) + timedelta(seconds=10 * step)
@@ -247,10 +252,20 @@ def day(seed: int) -> dict:
             se._last_position_check = se._last_reconcile = float("-inf")
         se._tick()
         verify(step)
+        # A readable orderbook and a price past the stop must always end the trade.
+        for p in se._open_positions():
+            if (p.entry_status == "FILLED" and p.exit_mode == "broker" and not B.down
+                    and not p.exit_pending_reason and not p.leg_missing
+                    and (B.price(p.symbol_name) - p.stop_loss_price) * p.side < 0):
+                late[p.trade_id] += 1
+                if late[p.trade_id] > 2:
+                    problems.append(f"tick {step}: {p.symbol_name} left open past its stop")
+            else:
+                late.pop(p.trade_id, None)
 
     for p in se._open_positions():
-        if p.sl_order_id and (B.price(p.symbol_name) - p.sl_limit_price) * p.side < 0:
-            stats["open past the stop loss limit"] += 1
+        if (B.price(p.symbol_name) - p.stop_loss_price) * p.side < 0:
+            stats["open past the stop at stop time"] += 1
 
     # Stop time: FYERS behaves again and everything must end flat.
     B.faulty, B.down = False, 0
@@ -292,6 +307,8 @@ def day(seed: int) -> dict:
     problems += errors[:3]
 
     stats["trades"] = len(real)
+    stats["stuck stops sold by the backup"] = sum(
+        "STOP LOSS NOT FILLED" in r["description"] for r in repo.list_app_logs(limit=10_000))
     stats["pnl compared"] = int(not estimated and not extra)
     stats["second trades"] = sum('"opened_alongside": true' in (t["details"] or "") for t in real)
     stats["partly filled"] = sum(

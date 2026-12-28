@@ -668,7 +668,6 @@ def get_ltp(symbol_name: str) -> float | None:
 ORDER_TYPE_LIMIT = 1
 ORDER_TYPE_MARKET = 2
 ORDER_TYPE_SL_MARKET = 3  # SL-M: trigger only
-ORDER_TYPE_SL_LIMIT = 4  # SL-L: trigger + limit
 
 # Fyers v3 orderbook status codes
 ORDER_STATUS_CANCELLED = 1
@@ -738,25 +737,25 @@ def place_limit_order(
     )
 
 
-def place_sl_limit_order(
+def place_sl_market_order(
     symbol_name: str,
     side: int,
     quantity: int,
     trigger_price: float,
-    limit_price: float,
     order_tag: str = "stoploss",
 ) -> dict:
     """
-    SL-L order (type 4) — used for the stop loss leg.
-    Fyers rule: sell needs limitPrice <= stopPrice, buy needs limitPrice >= stopPrice.
+    SL-M order (type 3) — used for the stop loss leg.
+    Fyers rule: a sell trigger must be below LTP, a buy trigger above it. Once
+    triggered, FYERS caps the price (Market Price Protection), so it can stay unfilled.
     """
     sym = to_fyers_symbol(symbol_name)
     return fyi.place_order_with_meta(
         sym,
         quantity,
-        ORDER_TYPE_SL_LIMIT,
+        ORDER_TYPE_SL_MARKET,
         side,
-        round_to_tick(limit_price),
+        0,
         round_to_tick(trigger_price),
         order_tag,
     )

@@ -18,7 +18,7 @@ Each **1 second**, while the strategy is **running** and inside the **trading wi
 | 4 | Depth re-check | Live book still on the same side right before ordering | — |
 | 5 | **Index candle colour** *(optional)* | All indexes' last closed candles green (BUY) / red (SELL) | Index Scanner list + per-index timeframe |
 | 6 | Sizing + entry | Limit at live ask (BUY) / bid (SELL), `qty = floor(balance × leverage / price)` | Leverage multiplier |
-| 7 | Bracket exits | Target limit + SL-L parked at the broker, OCO cancel | Stop loss %, Target % |
+| 7 | Bracket exits | Target limit + SL-M parked at the broker, OCO cancel | Stop loss %, Target % |
 
 ```
 tick (1s) ─► running & in window? ─► monitor every open trade (step 7)
@@ -84,7 +84,7 @@ The page has two separate lists: the **entry filter** (gate 5) and the **exit fi
 | Constant | Value | File | Meaning |
 |----------|-------|------|---------|
 | Engine tick | 1 s | `strategy_engine.py` | Scan / monitor frequency. |
-| `SL_LIMIT_BUFFER_PCT` | 0.10 % | `strategy_engine.py` | SL-L limit offset beyond the trigger. |
+| `SL_BACKUP_SEC` | 3 s | `strategy_engine.py` | Price past the stop this long with shares unsold: the app exits itself. |
 | `LEG_CANCEL_ATTEMPTS` | 3 | `strategy_engine.py` | Cancel + re-read attempts per tick for the losing leg. |
 | `LEG_POLL_MAX_ERRORS` | 10 | `strategy_engine.py` | Orderbook poll failures before falling back to local monitoring. |
 | `FALLBACK_ENTRY_QTY` | 1 | `strategy_engine.py` | Quantity sent when the balance cannot fund one share (first trade only). |
@@ -220,11 +220,12 @@ After the fill, SL and target are recomputed from the **real traded price**:
 | Leg | BUY entry | SELL entry |
 |-----|-----------|------------|
 | Target | SELL **LIMIT** at `fill × (1 + target%)` | BUY **LIMIT** at `fill × (1 − target%)` |
-| Stop loss | SELL **SL-L**, trigger `fill × (1 − SL%)`, limit 0.10 % below trigger | BUY **SL-L**, trigger `fill × (1 + SL%)`, limit 0.10 % above trigger |
+| Stop loss | SELL **SL-M**, trigger `fill × (1 − SL%)` | BUY **SL-M**, trigger `fill × (1 + SL%)` |
 
-Example — BUY filled at 100, SL 2 %, target 2 %: target SELL limit 102.00; SL-L trigger 98.00, limit 97.90.
+Example — BUY filled at 100, SL 2 %, target 2 %: target SELL limit 102.00; SL-M trigger 98.00.
 
 - Both legs are full quantity and polled every tick.
+- **Stop loss backup.** FYERS turns a triggered stop into a limit order at a protected price (Market Price Protection), so after a big jump it can stay unfilled. If the live price is at or past the stop for 3 s without a break and shares are unsold, both legs are cancelled and the rest is exited at market, retried until FYERS confirms. If price comes back, the 3 s start again. While the orderbook cannot be read the backup waits, because the stop may already have sold.
 - When one fills, the other is **cancelled and re-read** to confirm (up to 3 attempts per tick). Until confirmed, new entries are blocked. If the leftover leg executes, the position is flattened at market (`RECONCILE_FLATTEN`).
 - The trade closes at the leg's real traded price with reason `TARGET` or `SL`. Only then is the next entry allowed.
 

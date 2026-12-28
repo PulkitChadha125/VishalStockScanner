@@ -86,13 +86,13 @@ def test_second_trade_uses_free_money():
     section("40 of 99 fill -> second stock bought with the free 6,000")
     start()
     partial()
-    check("first protected for 40", legs("ALPHA"), [("LIMIT", 40.0), ("SL-L", 40.0)])
+    check("first protected for 40", legs("ALPHA"), [("LIMIT", 40.0), ("SL-M", 40.0)])
     second = offer("BETA", price=200.0)
     check("second sized on free balance", second["qty"], int(6_000 // 200.05))
     R.B.fill(second["id"], 200.0)
     se._tick()
     check("both open", open_names(), ["ALPHA", "BETA"])
-    check("second has its own legs", legs("BETA"), [("LIMIT", 29.0), ("SL-L", 29.0)])
+    check("second has its own legs", legs("BETA"), [("LIMIT", 29.0), ("SL-M", 29.0)])
     check("counts as two trades", repo.count_trades_today(), 2)
     check("never a third", offer("GAMMA"), None)
 
@@ -100,8 +100,8 @@ def test_second_trade_uses_free_money():
     se._tick()
     check("second closes on target alone", (open_names(), held("BETA")), (["ALPHA"], 0))
     check("first untouched", (legs("ALPHA"), held("ALPHA")),
-          ([("LIMIT", 40.0), ("SL-L", 40.0)], 40))
-    R.B.fill(live_leg("ALPHA", "SL-L"), 98.0)
+          ([("LIMIT", 40.0), ("SL-M", 40.0)], 40))
+    R.B.fill(live_leg("ALPHA", "SL-M"), 98.0)
     se._tick()
     check("first closes on stop loss alone", (open_names(), held("ALPHA")), ([], 0))
 
@@ -199,7 +199,7 @@ def test_second_partial():
     R.B.trade(entry["id"], 10, 100.0)
     R.B.book[entry["id"]]["status"] = S.ORDER_STATUS_CANCELLED
     se._tick()
-    check("protected for 10", legs("BETA"), [("LIMIT", 10.0), ("SL-L", 10.0)])
+    check("protected for 10", legs("BETA"), [("LIMIT", 10.0), ("SL-M", 10.0)])
     check("no third", offer("GAMMA"), None)
 
     section("Second rejected or unfilled -> first unaffected, slot free again")
@@ -219,7 +219,7 @@ def test_first_watched_while_second_fills():
     entry = offer("BETA")
     R.B.trade(entry["id"], 10, 100.0)
     gap, se.OTHER_TRADES_CHECK_SEC = se.OTHER_TRADES_CHECK_SEC, 0.0
-    sl, tgt = live_leg("ALPHA", "SL-L"), live_leg("ALPHA", "LIMIT")
+    sl, tgt = live_leg("ALPHA", "SL-M"), live_leg("ALPHA", "LIMIT")
     original = R.B.fetch_order_states
     seen = []
 
@@ -235,7 +235,7 @@ def test_first_watched_while_second_fills():
     se.OTHER_TRADES_CHECK_SEC = gap
     check("first closed during the chase", open_names(), ["BETA"])
     check("its target was cancelled", R.B.book[tgt]["status"], S.ORDER_STATUS_CANCELLED)
-    check("second protected for 10", legs("BETA"), [("LIMIT", 10.0), ("SL-L", 10.0)])
+    check("second protected for 10", legs("BETA"), [("LIMIT", 10.0), ("SL-M", 10.0)])
 
 
 def test_stuck_exit_does_not_hold_the_other():
